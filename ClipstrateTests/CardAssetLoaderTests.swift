@@ -62,7 +62,8 @@ final class CardAssetLoaderTests: XCTestCase {
             byteSize: full.utf8.count
         )
 
-        let result = try XCTUnwrap(await CardAssetLoader.shared.richText(for: item, store: blobs))
+        let preview = await CardAssetLoader.shared.richText(for: item, store: blobs)
+        let result = try XCTUnwrap(preview)
         XCTAssertEqual(
             String(result.characters).count,
             HistoryStore.previewTextLength,
