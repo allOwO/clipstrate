@@ -167,3 +167,19 @@ final class PasteServiceTests: XCTestCase {
         XCTAssertFalse(posted)
     }
 }
+
+extension PasteServiceTests {
+    func testSearchResultPastesCompleteUnicodeTextInsteadOfExcerpt() async throws {
+        let context = try makeContext()
+        defer { cleanUp(context) }
+        let store = try HistoryStore(path: context.tempDir.appendingPathComponent("search.sqlite").path)
+        let full = String(repeating: "🎨🇨🇳", count: 400) + "needle in tail"
+        try await store.upsert(ClipItem(kind: .text, plainText: full, contentHash: "emoji"))
+        let results = try await store.search("needle")
+        let item = try XCTUnwrap(results.first)
+        XCTAssertTrue(item.searchExcerpt?.contains("needle") == true)
+        let service = PasteService(pasteboard: context.pasteboard, historyStore: store, blobStore: context.blobs)
+        _ = await service.perform(item: item, plainText: true, action: .copy)
+        XCTAssertEqual(context.pasteboard.string(forType: .string), full)
+    }
+}

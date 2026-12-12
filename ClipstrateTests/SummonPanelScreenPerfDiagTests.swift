@@ -571,3 +571,41 @@ extension SummonPanelScreenPerfDiagTests {
         }
     }
 }
+
+extension SummonPanelScreenPerfDiagTests {
+    /// 只向测试窗口投递鼠标事件，绝不向系统或真实剪贴板发送粘贴。
+    func testEyeClickPreviewsWithoutPastingAndBodyClickActivates() throws {
+        try setUpPanel(itemCount: 12, on: XCTUnwrap(NSScreen.main), panelWidth: 1000)
+        panel.makeKey()
+        pump(0.1)
+        var activated = 0
+        model.setPasteHandler { _, _, _ in activated += 1 }
+        let viewport = scrollView.convert(scrollView.bounds, to: nil)
+        let left = viewport.minX + SummonPanelLayout.shadowPadding
+        let top = viewport.maxY - SummonPanelLayout.shadowPadding
+
+        func click(_ point: NSPoint) throws {
+            func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                ))
+            }
+            let down = try mouse(.leftMouseDown)
+            let up = try mouse(.leftMouseUp)
+            NSApp.sendEvent(down)
+            pump(0.05)
+            NSApp.sendEvent(up)
+            pump(0.4)
+        }
+        try click(NSPoint(x: left + DS.Metrics.cardSelected.width - 19, y: top - 18))
+        XCTAssertNotNil(model.previewItem)
+        XCTAssertEqual(activated, 0)
+        model.closePreview()
+        pump(0.25)
+        XCTAssertNil(model.previewItem)
+        try click(NSPoint(x: left + 70, y: top - 50))
+        XCTAssertEqual(activated, 1)
+    }
+}

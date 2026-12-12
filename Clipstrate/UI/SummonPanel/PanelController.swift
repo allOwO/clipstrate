@@ -151,15 +151,22 @@ final class PanelController: NSObject, NSWindowDelegate {
         guard isVisible else { return }
         removeMonitors()
         isVisible = false
+        let previewOpen = model.previewItem != nil
         model.endPresentation()
+        if previewOpen { panel.contentView?.layoutSubtreeIfNeeded() }
         panel.orderOut(nil)
         cancelFadeOut()
         // 把焦点还给唤出前的 App，随后合成的 ⌘V 才落回它的输入框。
         previousApp?.activate()
     }
 
-    /// 隐藏期间保持快照新鲜，让唤出时的刷新退化成空操作（否则窗口会在用户眼前改尺寸、
-    /// 新卡重放进场动画；详见 SummonPanelModel.refreshWhileHidden）。
+    /// 清理后立即丢弃旧快照，避免旧卡片在下次唤出时短暂闪现。
+    func historyCleared() {
+        if isVisible { hideImmediately() }
+        model.invalidateHistory()
+    }
+
+    /// 仅隐藏时后台更新首屏，避免打断浏览。
     func refreshSnapshotIfHidden() {
         guard !isVisible else { return }
         model.refreshWhileHidden()
@@ -203,8 +210,8 @@ final class PanelController: NSObject, NSWindowDelegate {
             itemCount: model.items.count,
             selectedIndex: model.selectedIndex,
             availableWidth: visibleFrame.width,
-            overlayPresented: model.overlayView != nil,
-            searching: model.isSearching
+            overlayPresented: model.hasOverlay,
+            searching: model.isSearching || model.showsFilters
         )
         let frame = PanelPlacement.frame(
             panelSize: panelSize,
@@ -248,6 +255,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             return consumed ? nil : event
         }
 
+        if model.hasOverlay { return event }
         return handleSearchKey(event)
     }
 

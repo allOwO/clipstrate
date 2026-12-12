@@ -121,7 +121,7 @@ final class PasteService {
     /// 完整内容，直接用、不回源；仅当预览可能被截断（长度达上限）时才按 id 回库取全文。
     private func fullPlainText(for item: ClipItem) async -> String? {
         guard let preview = item.plainText else { return nil }
-        if preview.count < HistoryStore.previewTextLength { return preview }   // 短内容即完整
+        if preview.unicodeScalars.count < HistoryStore.previewTextLength { return preview }   // 短内容即完整
         if let id = item.id, let historyStore,
            let full = try? await historyStore.fullText(id: id) {
             return full

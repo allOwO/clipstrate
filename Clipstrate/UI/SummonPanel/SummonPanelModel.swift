@@ -14,12 +14,21 @@ final class SummonPanelModel: ObservableObject {
 
     // 面板内搜索（type-to-search，01 §3.6）
     @Published private(set) var searchQuery = ""
+    @Published private(set) var filter = HistoryFilter()
+    @Published private(set) var showsFilters = false
+    @Published private(set) var previewItem: ClipItem?
+    @Published private(set) var resultQuery = ""
+    @Published private(set) var resultRevision = 0
     @Published private(set) var matchCount = 0
     /// 面板显示期间预先聚焦隐藏输入客户端，中英文都可直接输入。
     @Published var imeInputActive = false
 
     /// 输入客户端可以常驻准备；只有实际存在查询词时才显示搜索胶囊、进入搜索态。
-    var isSearching: Bool { !searchQuery.isEmpty }
+    var isSearching: Bool { !searchQuery.isEmpty || filter.isActive }
+    var hasOverlay: Bool { overlayView != nil || previewItem != nil }
+    private var browsingItems: [ClipItem]?
+    private var filterPending = false
+    private var chopTask: Task<Void, Never>?
 
     /// 波浪放大状态（「完整特效」）。刻意不并入本 model 的 @Published：指针 120Hz 移动
     /// 只重求值观察它的 waveMagnify 修饰器，不触发面板 body / 卡片内容重算。
@@ -32,7 +41,7 @@ final class SummonPanelModel: ObservableObject {
     var onRequestClose: (() -> Void)?
     let blobStore: BlobStore?
 
-    private let historyStore: HistoryStore?
+    let historyStore: HistoryStore?
     private var overlayBuilder: ChopOverlayBuilder?
     private var pasteHandler: SummonPasteHandler?
     private var refreshTask: Task<Void, Never>?
@@ -73,13 +82,7 @@ final class SummonPanelModel: ObservableObject {
         }
     }
 
-    /// 隐藏期间保持快照新鲜。`show()` 是同步的，`beginPresentation()` 里的 refresh 是
-    /// Task，绝不可能在 orderFrontRegardless() 之前落地——所以只在唤出时刷新，等于
-    /// 「先按过期快照把面板显示出去，再在用户眼前修正」：条数变了窗口就改尺寸，
-    /// contentHash 变了新卡还会重放错开的进场 spring（冷库读盘 200–300ms 时尤其明显，
-    /// 复现与机制见 SummonPanelColdSummonDiagTests）。
-    /// 捕获新剪贴板 / 清理过期条目之后调用本方法，唤出时的 refresh 就退化成空操作。
-    /// 面板可见时不刷：那会让卡片在用户正看着的时候变动。
+    /// 捕获或清理记录后更新隐藏面板，避免唤出后因异步刷新而改变窗口宽度。
     func refreshWhileHidden() {
         guard !isPanelPresented else { return }
         refresh()
@@ -111,6 +114,15 @@ final class SummonPanelModel: ObservableObject {
     private func resetSearchState() {
         searchTask?.cancel()
         searchTask = nil
+        chopTask?.cancel()
+        chopTask = nil
+        filterPending = false
+        if let browsingItems { items = browsingItems }
+        browsingItems = nil
+        if previewItem != nil { previewItem = nil }
+        if showsFilters { showsFilters = false }
+        if filter.isActive { filter = HistoryFilter() }
+        if !resultQuery.isEmpty { resultQuery = "" }
         searchQuery = ""
         imeInputActive = false
         matchCount = 0
@@ -127,6 +139,19 @@ final class SummonPanelModel: ObservableObject {
     /// 返回 true 表示该键已由面板消费；卡片层的 esc 返回 false，由 Controller 关闭面板。
     @discardableResult
     func handle(_ command: SummonPanelCommand) -> Bool {
+        if previewItem != nil {
+            switch command {
+            case .escape, .togglePreview: closePreview()
+            case .moveLeft, .moveRight:
+                guard !items.isEmpty else { return true }
+                moveSelection(by: command == .moveLeft ? -1 : 1)
+                previewItem = selectedItem
+            case .activate: pasteSelected(plainText: false, source: .return)
+            case .activatePlainText: pasteSelected(plainText: true, source: .return)
+            default: return false
+            }
+            return true
+        }
         if overlayView != nil {
             if command == .escape {
                 dismissOverlay()
@@ -142,7 +167,7 @@ final class SummonPanelModel: ObservableObject {
                 return true
             }
             // 两段式 esc（01 §3.6）：先清空搜索回全量，再关面板。
-            if isSearching {
+            if isSearching || showsFilters {
                 exitSearch()
                 return true
             }
@@ -165,6 +190,13 @@ final class SummonPanelModel: ObservableObject {
             performFocusedAction()
         case .activatePlainText:
             pasteSelected(plainText: true, source: .return)
+        case .togglePreview:
+            guard let selectedItem else { return true }
+            chopTask?.cancel()
+            imeInputActive = false
+            wave.pointerExited()
+            previewItem = selectedItem
+            onLayoutChange?()
         case .openChop:
             presentSelectedChopOverlay()
         case .digit(let oneBased):
@@ -173,6 +205,33 @@ final class SummonPanelModel: ObservableObject {
             break
         }
         return true
+    }
+
+    func closePreview() {
+        guard previewItem != nil else { return }
+        previewItem = nil
+        if filterPending { scheduleFilter() }
+        if isPanelPresented { beginIMEInput() }
+    }
+
+    func toggleFilters() {
+        showsFilters.toggle()
+        if !showsFilters { setFilter(HistoryFilter()) }
+        onLayoutChange?()
+    }
+
+    func setFilter(_ value: HistoryFilter) {
+        guard filter != value else { return }
+        filter = value
+        scheduleFilter()
+    }
+
+    func invalidateHistory() {
+        refreshTask?.cancel()
+        resetSearchState()
+        items = []
+        selectedIndex = 0
+        refresh()
     }
 
     /// 数字直贴：选中第 N 条并粘贴（走「按下后（数字键）」设置）。越界忽略。
@@ -195,7 +254,7 @@ final class SummonPanelModel: ObservableObject {
     /// 鼠标悬停即聚焦：把选中切到光标所在卡使其放大，与键盘左右选择齐平。
     /// 悬停触发的变更不自动滚动（滚动只应由键盘导航触发，否则鼠标会追着卡跑）。
     func hoverSelect(at index: Int) {
-        guard isPanelPresented, overlayView == nil,
+        guard isPanelPresented, !hasOverlay,
               items.indices.contains(index), index != selectedIndex else { return }
         // 双指滑动时指针不动，卡片从指针下经过一样会触发 onHover——滚动是用户在「扫」
         // 卡片，光标下的卡要实时放大跟手（选中卡宽度 128↔252 切换时下游卡有一次平移，
@@ -236,9 +295,11 @@ final class SummonPanelModel: ObservableObject {
         guard item.kind == .text, !(item.plainText ?? "").isEmpty, overlayBuilder != nil else { return }
         imeInputActive = false
         // 列表条目只带预览文本；分词需完整全文，按 id 补全后再构建 overlay（DB 读在后台）。
-        Task { [weak self] in
+        chopTask?.cancel()
+        chopTask = Task { [weak self] in
             guard let self else { return }
             let fullItem = await self.itemWithFullText(item)
+            guard !Task.isCancelled else { return }
             self.buildChopOverlay(for: fullItem)
         }
     }
@@ -246,7 +307,7 @@ final class SummonPanelModel: ObservableObject {
     /// 用完整 `plain_text` 补全列表条目（列表只带预览）；取不到则原样返回。
     /// 短内容（预览未顶到上限）即完整，直接返回、不回源。
     private func itemWithFullText(_ item: ClipItem) async -> ClipItem {
-        if let preview = item.plainText, preview.count < HistoryStore.previewTextLength {
+        if let preview = item.plainText, preview.unicodeScalars.count < HistoryStore.previewTextLength {
             return item
         }
         guard let id = item.id, let historyStore,
@@ -320,6 +381,13 @@ final class SummonPanelModel: ObservableObject {
         searchTask?.cancel()
         searchTask = nil
         searchQuery = ""
+        filter = HistoryFilter()
+        showsFilters = false
+        resultQuery = ""
+        filterPending = false
+        if let browsingItems { items = browsingItems }
+        browsingItems = nil
+        resultRevision &+= 1
         matchCount = 0
         selectedIndex = 0
         focus = .card
@@ -329,7 +397,9 @@ final class SummonPanelModel: ObservableObject {
 
     private func scheduleFilter() {
         searchTask?.cancel()
+        filterPending = true
         let query = searchQuery
+        if browsingItems == nil { browsingItems = items }
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(100))
             guard !Task.isCancelled else { return }
@@ -339,25 +409,32 @@ final class SummonPanelModel: ObservableObject {
 
     private func runFilter(_ query: String) async {
         guard let historyStore else { return }
+        let requestedFilter = filter
         let results: [ClipItem]
-        if query.isEmpty {
+        if query.isEmpty && !filter.isActive {
             results = (try? await historyStore.page(limit: Settings.panelItemCount)) ?? []
         } else {
             // 搜索用更大的结果上限（与浏览显示解耦），避免命中较多时截断较旧匹配。
-            results = (try? await historyStore.search(query, limit: SummonPanelLayout.searchResultLimit)) ?? []
+            results = (try? await historyStore.search(query, filter: requestedFilter, limit: SummonPanelLayout.searchResultLimit)) ?? []
         }
-        guard query == searchQuery else { return }   // 期间查询词已变，丢弃过期结果
+        guard !Task.isCancelled, query == searchQuery, requestedFilter == filter, previewItem == nil else { return }
+        filterPending = false
+        if !isSearching { browsingItems = nil }
+        resultQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        resultRevision &+= 1
         // 渲染条数守住 maximumItemCount（与 init 一致）：searchResultLimit(300) 高于它，
         // 不截断会让卡片条实际卡数超出 cardStripWidth 的计量上限，滚动范围随之算短。
         // 命中总数仍按未截断的结果显示。
         items = Array(results.prefix(SummonPanelLayout.maximumItemCount))
         matchCount = results.count
-        selectedIndex = min(selectedIndex, max(0, items.count - 1))
+        selectedIndex = 0
         focus = .card
         onLayoutChange?()
     }
 
     func tearDown() {
+        chopTask?.cancel()
+        chopTask = nil
         refreshTask?.cancel()
         refreshTask = nil
         searchTask?.cancel()
@@ -373,7 +450,7 @@ final class SummonPanelModel: ObservableObject {
             do {
                 let page = try await historyStore.page(limit: Settings.panelItemCount)
                 // 预热快照未变时避免在进场期间再次发布整页和选中状态。
-                guard !Task.isCancelled, let self, !isSearching, page != items else { return }
+                guard !Task.isCancelled, let self, !isSearching, !hasOverlay, page != items else { return }
                 let previousCount = items.count
                 items = page
                 selectedIndex = min(selectedIndex, max(0, page.count - 1))

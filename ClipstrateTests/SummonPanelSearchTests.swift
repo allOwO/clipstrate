@@ -140,3 +140,119 @@ final class SummonPanelSearchTests: XCTestCase {
         XCTAssertEqual(model.matchCount, 1)
     }
 }
+
+extension SummonPanelSearchTests {
+    func testFilterCombinesWithQueryAndPreviewRestoresFocus() async throws {
+        try await store.upsert(text("无关", "h1"))
+        try await store.upsert(text("一条链接 https://example.com/path", "h2"))
+        try await store.upsert(text("一条记录", "h3"))
+        let model = SummonPanelModel(historyStore: store)
+        defer { model.tearDown() }
+        model.beginPresentation()
+        model.beginIMEInput()
+        model.toggleFilters()
+        model.setFilter(HistoryFilter(category: .link))
+        model.setSearchQuery("一条")
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(model.items.map(\.contentHash), ["h2"])
+        XCTAssertTrue(model.handle(.togglePreview))
+        XCTAssertEqual(model.previewItem?.contentHash, "h2")
+        XCTAssertFalse(model.imeInputActive)
+        XCTAssertTrue(model.handle(.escape))
+        XCTAssertTrue(model.imeInputActive)
+        XCTAssertEqual(model.searchQuery, "一条")
+        XCTAssertTrue(model.handle(.escape))
+        XCTAssertFalse(model.showsFilters)
+        XCTAssertFalse(model.filter.isActive)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(model.items.count, 3)
+    }
+
+    func testPreviewKeyboardAndLifecycle() {
+        XCTAssertEqual(SummonKeyMap.command(keyCode: 16, option: false, command: true, digitModifier: .cmd), .togglePreview)
+        XCTAssertNil(SummonKeyMap.command(keyCode: 16, option: false, command: false, digitModifier: .cmd))
+        let model = SummonPanelModel(historyStore: nil, initialItems: [text("A", "a"), text("B", "b")])
+        model.beginPresentation()
+        model.handle(.togglePreview)
+        model.handle(.moveRight)
+        XCTAssertEqual(model.previewItem?.plainText, "B")
+        model.handle(.togglePreview)
+        XCTAssertNil(model.previewItem)
+        XCTAssertEqual(model.selectedIndex, 1)
+        model.handle(.togglePreview)
+        model.endPresentation()
+        XCTAssertNil(model.previewItem)
+        XCTAssertFalse(model.hasOverlay)
+    }
+
+    func testHighlightAndTime() {
+        let marked = SearchHighlight.marked("中文 abc 🏝️ AbC", query: "ABC")
+        XCTAssertEqual(String(marked.characters), "中文 abc 🏝️ AbC")
+        XCTAssertEqual(marked.runs.filter { $0.backgroundColor != nil }.count, 2)
+        XCTAssertEqual(ClipTime.relative(0, now: 10_000), "刚刚")
+        XCTAssertEqual(ClipTime.relative(0, now: 181_000), "3 分钟前")
+        XCTAssertEqual(ClipTime.relative(0, now: 7_201_000), "2 小时前")
+    }
+}
+
+extension SummonPanelSearchTests {
+    func testRepeatedFullPreviewReleasesTextView() async throws {
+        let long = String(repeating: "搜索与预览测试 text\n", count: 12000) + "最后一行"
+        try await store.upsert(text(long, "long"))
+        let page = try await store.page()
+        let model = SummonPanelModel(historyStore: store, initialItems: page)
+        let panel = SummonPanel(contentRect: NSRect(x: 40, y: 80, width: 800, height: 460),
+                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.contentView = SummonPanelView(model: model).makeHostingView()
+        model.beginPresentation()
+        panel.orderFrontForPresentation()
+        defer { panel.orderOut(nil); model.tearDown() }
+
+        func findPreview(_ view: NSView) -> NSTextView? {
+            if let text = view as? NSTextView, !text.isEditable { return text }
+            for child in view.subviews {
+                if let text = findPreview(child) { return text }
+            }
+            return nil
+        }
+        func footprint() -> Int {
+            var info = task_vm_info()
+            var count = mach_msg_type_number_t(MemoryLayout<task_vm_info>.size / MemoryLayout<natural_t>.size)
+            let result = withUnsafeMutablePointer(to: &info) { pointer in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                }
+            }
+            return result == KERN_SUCCESS ? Int(info.phys_footprint / 1024) : -1
+        }
+        try await Task.sleep(for: .milliseconds(420))
+        let start = footprint()
+        var peak = start
+        var samples: [Int] = []
+        weak var previous: NSTextView?
+        for _ in 0..<6 {
+            model.handle(.togglePreview)
+            for _ in 0..<60 where findPreview(panel.contentView!) == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            weak var view: NSTextView?
+            autoreleasepool {
+                view = findPreview(panel.contentView!)
+                XCTAssertEqual(view?.string.count, long.count)
+                XCTAssertTrue(view?.string.hasSuffix("最后一行") == true)
+            }
+            peak = max(peak, footprint())
+            model.handle(.escape)
+            try await Task.sleep(for: .milliseconds(300))
+            // AppKit 可能持有最后一个已拆下的空视图，全文必须立即释放，旧宿主不能累积。
+            XCTAssertNil(view?.window)
+            XCTAssertEqual(view?.string.count ?? 0, 0)
+            XCTAssertNil(previous)
+            previous = view
+            XCTAssertEqual(model.items.first?.plainText?.count, HistoryStore.previewTextLength)
+            samples.append(footprint())
+        }
+        print("[preview KiB] baseline=\(start) peak=\(peak) closed=\(samples)")
+    }
+}

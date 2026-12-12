@@ -13,11 +13,12 @@ enum SummonPanelCommand: Equatable, Sendable {
     case activate
     case activatePlainText
     case openChop
+    case togglePreview
     case digit(Int)        // 数字直贴：粘贴第 N 条（1–9）
     case escape
 }
 
-/// 粘贴触发来源。决定读「按下后（数字键）」还是「双击/回车」设置（01 §3.5）。
+/// 粘贴触发来源。决定读「按下后（数字键）」还是「单击/回车」设置（01 §3.5）。
 enum SummonPasteSource: Sendable, Equatable {
     case press    // 数字键直贴
     case `return` // ⏎ / 点击选中卡 / 动作胶囊
@@ -36,6 +37,7 @@ enum SummonKeyMap {
         case 125: return .moveDown
         case 126: return .moveUp
         case 36, 76: return option ? .activatePlainText : .activate
+        case 16 where command && !option: return .togglePreview
         case 48: return .openChop
         case 53: return .escape
         default:

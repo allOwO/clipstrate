@@ -345,7 +345,7 @@ struct SettingsView: View {
                     actionPicker(selection: pressActionBinding)
                 }
                 SettingsDivider()
-                SettingsRow("双击 / 回车") {
+                SettingsRow("单击卡片 / 回车") {
                     actionPicker(selection: returnActionBinding)
                 }
                 SettingsDivider()

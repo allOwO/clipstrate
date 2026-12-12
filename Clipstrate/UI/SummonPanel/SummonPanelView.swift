@@ -28,11 +28,22 @@ struct SummonPanelView: View {
             searchInput
 
             cardLayer
-                .opacity(model.overlayView == nil ? 1 : DS.Metrics.overlayDimOpacity)
-                .allowsHitTesting(model.overlayView == nil)
-                .animation(.easeInOut(duration: DS.Anim.ringFadeDuration), value: model.overlayView != nil)
+                .opacity(!model.hasOverlay ? 1 : DS.Metrics.overlayDimOpacity)
+                .allowsHitTesting(!model.hasOverlay)
+                .animation(.easeInOut(duration: DS.Anim.ringFadeDuration), value: model.hasOverlay)
 
-            if let overlayView = model.overlayView {
+            if let item = model.previewItem {
+                HistoryPreview(
+                    item: item, query: model.resultQuery, store: model.historyStore, blobs: model.blobStore,
+                    actionTitle: Settings.returnAction == .paste ? "粘贴" : "复制",
+                    activate: { model.handle(.activate) },
+                    move: model.items.count > 1 ? { model.handle($0 < 0 ? .moveLeft : .moveRight) } : nil,
+                    close: { model.closePreview() }
+                )
+                .id(item.contentHash)
+                .frame(maxWidth: DS.Metrics.chopOverlayMaxWidth, maxHeight: 410)
+                .glassSurface(cornerRadius: 22)
+            } else if let overlayView = model.overlayView {
                 overlayView
                     .frame(maxWidth: DS.Metrics.chopOverlayMaxWidth)
                     .transition(MotionPolicy.overlayTransition)
@@ -57,7 +68,7 @@ struct SummonPanelView: View {
 
     private var cardLayer: some View {
         VStack(spacing: DS.Metrics.hintPillGap) {
-            if model.isSearching { searchCapsule }
+            if model.isSearching || model.showsFilters { searchCapsule }
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
                     if model.items.isEmpty {
@@ -74,6 +85,8 @@ struct SummonPanelView: View {
                                         isSelected: index == model.selectedIndex,
                                         focusedActionIndex: index == model.selectedIndex ? model.focus.actionIndex : nil,
                                         model: model,
+                                        query: model.resultQuery,
+                                        timeEpoch: index == model.selectedIndex ? model.presentationEpoch : 0,
                                         isScrolling: model.isScrolling
                                     )
                                     .equatable()
@@ -153,6 +166,9 @@ struct SummonPanelView: View {
                     }
                     enteredEpoch = epoch
                 }
+                .onChange(of: model.resultRevision) { _, _ in
+                    if !model.items.isEmpty { proxy.scrollTo(ScrollTarget.strip, anchor: .leading) }
+                }
                 .onChange(of: model.selectedIndex) { _, index in
                     // 悬停触发的选中只放大不滚动；键盘导航才滚动定位（瞬时，无滚动动画）。
                     guard model.shouldAutoScrollToSelection(),
@@ -162,7 +178,7 @@ struct SummonPanelView: View {
             }
             .frame(height: DS.Metrics.cardSelected.height + SummonPanelLayout.shadowPadding * 2)
 
-            SummonHintPill()
+            SummonHintPill(model: model)
         }
         .padding(.vertical, SummonPanelLayout.verticalPadding)
     }
@@ -176,7 +192,7 @@ struct SummonPanelView: View {
     }
 
     private var emptyState: some View {
-        Text("尚无剪贴板历史")
+        Text(model.isSearching ? "无匹配" : "尚无剪贴板历史")
             .font(.system(size: 12.5))
             .foregroundStyle(.secondary)
             .padding(.horizontal, 22)
@@ -189,17 +205,25 @@ struct SummonPanelView: View {
     /// 胶囊仅负责显示，因此中英文都能从第一个字符直接搜索。
     private var searchCapsule: some View {
         HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-            Text(model.searchQuery)
-            .font(.system(size: 13))
-            .foregroundStyle(.primary)
-            .frame(minWidth: 60)
-            .fixedSize()
-            Text(model.items.isEmpty ? "无匹配" : "\(model.matchCount)")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+            if model.showsFilters {
+                HistoryFilterBar(
+                    filter: Binding(get: { model.filter }, set: { model.setFilter($0) }),
+                    store: model.historyStore, close: { model.toggleFilters() }
+                )
+            }
+            if !model.searchQuery.isEmpty {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                Text(model.searchQuery)
+                    .font(.system(size: 13))
+                    .lineLimit(1).truncationMode(.head)
+                    .frame(maxWidth: model.showsFilters ? 180 : 400, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if model.isSearching {
+                Text(model.items.isEmpty ? "无匹配" : "\(model.matchCount)")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
@@ -319,11 +343,14 @@ private struct SummonCardView: View, Equatable {
     let focusedActionIndex: Int?
     // 只用来分发操作和访问固定的 blobStore。可变显示状态由外层观察并按值传入。
     let model: SummonPanelModel
+    let query: String
+    let timeEpoch: Int
     let isScrolling: Bool
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.model === rhs.model && lhs.index == rhs.index && lhs.isSelected == rhs.isSelected
             && lhs.focusedActionIndex == rhs.focusedActionIndex
+            && lhs.query == rhs.query && lhs.timeEpoch == rhs.timeEpoch
             && lhs.isScrolling == rhs.isScrolling && lhs.item == rhs.item
     }
 
@@ -343,13 +370,20 @@ private struct SummonCardView: View, Equatable {
         // 而 header / content / 无障碍标签都要用它——按计算属性写会在一次 body 求值里重复构造。
         let presentation = ClipCardPresentation(item: item)
         return VStack(alignment: .leading, spacing: 0) {
-            header(presentation)
-            content(presentation)
+            Button(action: { model.activateCard(at: index) }) {
+                VStack(alignment: .leading, spacing: 0) {
+                    header(presentation)
+                    content(presentation)
+                }
+                .padding([.horizontal, .top], 10)
+                .padding(.bottom, isSelected && item.kind == .text ? 0 : 10)
+                .contentShape(RoundedRectangle(cornerRadius: DS.Metrics.cardCornerRadius, style: .continuous))
+            }
+            .buttonStyle(.plain)
             if isSelected, item.kind == .text {
-                actions
+                actions.padding([.horizontal, .bottom], 10)
             }
         }
-        .padding(10)
         // 内层只按目标尺寸排版一次，避免正文、按钮和来源角标在每一帧重新换行。
         // 外框与描边继续平滑生长，超出动画中间尺寸的内容由下面的圆角轮廓裁掉。
         .frame(width: size.width, height: size.height, alignment: .topLeading)
@@ -386,10 +420,12 @@ private struct SummonCardView: View, Equatable {
             value: isSelected
         )
         .contentShape(RoundedRectangle(cornerRadius: DS.Metrics.cardCornerRadius, style: .continuous))
-        .onTapGesture { model.activateCard(at: index) }
-        .onHover { hovering in if hovering { model.hoverSelect(at: index) } }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("第 \(index + 1) 条，\(presentation.typeLabel)，\(presentation.body)")
+        .overlay(alignment: .topTrailing) {
+            if isSelected { PreviewButton { model.handle(.togglePreview) } }
+        }
+        .onHover { hovering in if hovering { model.hoverSelect(at: index) } }
     }
 
     private func header(_ presentation: ClipCardPresentation) -> some View {
@@ -413,10 +449,17 @@ private struct SummonCardView: View, Equatable {
             Spacer(minLength: 2)
 
             if let sourceName = presentation.sourceName {
-                SourceAppBadge(bundleID: item.appBundleID, name: sourceName)
+                SourceAppBadge(bundleID: item.appBundleID, name: sourceName, query: query)
+            }
+            if isSelected {
+                Text(ClipTime.relative(item.lastUsedAt))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
             }
         }
         .frame(height: 16)
+        .padding(.trailing, isSelected ? 26 : 0)
         .padding(.bottom, 6)
     }
 
@@ -427,6 +470,7 @@ private struct SummonCardView: View, Equatable {
             TextCardContent(
                 item: item,
                 presentation: presentation,
+                query: query,
                 isSelected: isSelected,
                 blobStore: model.blobStore
             )
@@ -434,11 +478,12 @@ private struct SummonCardView: View, Equatable {
             ImageCardContent(
                 item: item,
                 presentation: presentation,
+                query: query,
                 isSelected: isSelected,
                 blobStore: model.blobStore
             )
         case .file:
-            FileCardContent(item: item, presentation: presentation, isSelected: isSelected)
+            FileCardContent(item: item, presentation: presentation, query: query, isSelected: isSelected)
         }
     }
 
@@ -477,6 +522,7 @@ private struct CardEntrance: ViewModifier {
 private struct TextCardContent: View {
     let item: ClipItem
     let presentation: ClipCardPresentation
+    let query: String
     let isSelected: Bool
     let blobStore: BlobStore?
 
@@ -484,7 +530,9 @@ private struct TextCardContent: View {
 
     var body: some View {
         Group {
-            if let richText {
+            if !query.isEmpty {
+                SearchHighlight.text(item.searchExcerpt ?? presentation.body, query: query)
+            } else if let richText {
                 Text(richText)
             } else {
                 Text(presentation.body)
@@ -496,8 +544,8 @@ private struct TextCardContent: View {
         .lineLimit(isSelected ? 6 : 4)
         .multilineTextAlignment(.leading)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task(id: item.blobPath) {
-            guard item.isRich, let blobStore else { return }
+        .task(id: query.isEmpty ? item.blobPath : nil) {
+            guard query.isEmpty, item.isRich, let blobStore else { return }
             richText = await CardAssetLoader.shared.richText(for: item, store: blobStore)
         }
     }
@@ -506,6 +554,7 @@ private struct TextCardContent: View {
 private struct ImageCardContent: View {
     let item: ClipItem
     let presentation: ClipCardPresentation
+    let query: String
     let isSelected: Bool
     let blobStore: BlobStore?
 
@@ -531,8 +580,8 @@ private struct ImageCardContent: View {
                 }
                 .background(DS.Colors.placeholderFill)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            if isSelected {
-                Text(presentation.body)
+            if isSelected || !query.isEmpty {
+                SearchHighlight.text(presentation.body, query: query)
                     .font(DS.Typography.cardMeta)
                     .lineLimit(1)
             }
@@ -554,6 +603,7 @@ private struct ImageCardContent: View {
 private struct FileCardContent: View {
     let item: ClipItem
     let presentation: ClipCardPresentation
+    let query: String
     let isSelected: Bool
 
     @State private var meta: String?
@@ -576,7 +626,7 @@ private struct FileCardContent: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Text(presentation.body)
+            SearchHighlight.text(presentation.body, query: query)
                 .font(DS.Typography.cardMeta)
                 .lineLimit(1)
             if let meta {
@@ -620,6 +670,7 @@ private final class FileIconCache {
 private struct SourceAppBadge: View {
     let bundleID: String?
     let name: String
+    let query: String
 
     @State private var icon: NSImage?
 
@@ -631,7 +682,7 @@ private struct SourceAppBadge: View {
                     .interpolation(.high)
                     .frame(width: 12, height: 12)
             }
-            Text(name)
+            SearchHighlight.text(name, query: query)
                 .font(.system(size: 11))
                 .lineLimit(1)
         }
@@ -678,18 +729,25 @@ private extension SummonPanelFocus {
 }
 
 private struct SummonHintPill: View {
+    let model: SummonPanelModel
+
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 11) {
+            Button(action: { model.toggleFilters() }) {
+                Label("筛选", systemImage: "line.3.horizontal.decrease.circle")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
             hint("←→", "选择")
             if let digitKey = Self.digitHintKey { hint(digitKey, "快速粘贴") }
-            hint("⏎", "/ 点击 粘贴")
+            hint("⏎", Settings.returnAction == .paste ? "/ 单击粘贴" : "/ 单击复制")
             hint("⌥⏎", "纯文本粘贴")
             hint("Tab", "分词")
             hint("打字", "搜索")
             hint("esc", "关闭")
         }
         .font(.system(size: 11))
-        .foregroundStyle(.tertiary)
+        .foregroundStyle(.secondary)
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
         .fixedSize()

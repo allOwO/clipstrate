@@ -107,3 +107,17 @@ final class ImageThumbnailerTests: XCTestCase {
         return output as Data
     }
 }
+
+extension ImageThumbnailerTests {
+    @MainActor
+    func testQuickPreviewDownsamplesFromURL() async throws {
+        let data = try makePNG(width: 3200, height: 1800)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png")
+        try data.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = await PreviewAsset.image(at: url)
+        let image = try XCTUnwrap(result)
+        XCTAssertEqual(image.width, PreviewAsset.pixelLimit)
+        XCTAssertEqual(image.height, 900)
+    }
+}
