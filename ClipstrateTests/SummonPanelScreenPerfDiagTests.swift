@@ -73,7 +73,7 @@ final class SummonPanelScreenPerfDiagTests: XCTestCase {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.animationBehavior = .none
-        panel.contentView = NSHostingView(rootView: SummonPanelView(model: model))
+        panel.contentView = SummonPanelView(model: model).makeHostingView()
         model.beginPresentation()
 
         // 摆到目标屏 visibleFrame 的水平居中、靠下——与生产的 caret 锚点定位同区域。
@@ -480,5 +480,69 @@ private final class FrameRecorder: NSObject {
 
     @objc func tick(_ link: CADisplayLink) {
         stamps.append(link.timestamp)
+    }
+}
+
+extension SummonPanelScreenPerfDiagTests {
+    /// 跨唤出复用同一批卡片，不应把上次浏览位置留给新一轮。
+    func testKeyboardNavigationAndReopenRestoreViewport() throws {
+        try setUpPanel(itemCount: 50, on: XCTUnwrap(NSScreen.main), panelWidth: 1000)
+        model.handle(.moveLeft)
+        pump(0.3)
+        XCTAssertEqual(model.selectedIndex, 49)
+        XCTAssertGreaterThan(clip.bounds.minX, 5000)
+        model.endPresentation()
+        pump(0.2)
+        panel.orderOut(nil)
+        model.beginPresentation()
+        panel.orderFrontRegardless()
+        pump(0.5)
+        XCTAssertEqual(model.selectedIndex, 0)
+        XCTAssertEqual(clip.bounds.minX, 0, accuracy: 1)
+    }
+
+    /// 固定工作量，分开记录重复唤出的首帧提交、进场 CPU 和连续扫卡 CPU。
+    /// 屏幕休眠时 display link 没有采样，仍能比较相同操作的进程 CPU 用时。
+    func testRepeatSummonAndSweep() throws {
+        let screen = try XCTUnwrap(NSScreen.main)
+        let width = SummonPanelLayout.panelSize(itemCount: 200, availableWidth: screen.visibleFrame.width).width
+        try setUpPanel(itemCount: 200, on: screen, panelWidth: width)
+        let recorder = FrameRecorder()
+        let link = try XCTUnwrap(panel.contentView).displayLink(
+            target: recorder, selector: #selector(FrameRecorder.tick(_:))
+        )
+        link.add(to: .main, forMode: .default)
+        defer { link.invalidate() }
+        for pass in 0..<3 {
+            model.endPresentation()
+            pump(0.22)
+            panel.orderOut(nil)
+            let start = cpuSeconds()
+            let clock = CACurrentMediaTime()
+            model.beginPresentation()
+            panel.orderFrontRegardless()
+            panel.contentView?.layoutSubtreeIfNeeded()
+            panel.displayIfNeeded()
+            CATransaction.flush()
+            let first = (CACurrentMediaTime() - clock) * 1000
+            pump(0.58)
+            let entrance = cpuSeconds() - start
+            let before = cpuSeconds()
+            recorder.stamps.removeAll()
+            model.scrollPhaseChanged(isScrolling: true)
+            for step in 0..<180 {
+                let x = CGFloat(1 - cos(Double(step) * .pi / 30)) * (width - 140) / 2
+                model.wave.pointerMoved(to: x)
+                model.hoverSelect(at: Int(x / 138))
+                pump(0.008)
+            }
+            model.scrollPhaseChanged(isScrolling: false)
+            let cpu = cpuSeconds() - before
+            let stamps = recorder.stamps
+            let gaps = zip(stamps.dropFirst(), stamps).map { ($0 - $1) * 1000 }.sorted()
+            let p95 = gaps.isEmpty ? "n/a" : String(format: "%.1fms", gaps[gaps.count * 95 / 100])
+            print("[sweep] pass=\(pass) width=\(width) first=\(first)ms entrance=\(entrance)s " +
+                  "sweepCPU=\(cpu)s ticks=\(stamps.count) p95=\(p95)")
+        }
     }
 }

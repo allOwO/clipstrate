@@ -59,7 +59,7 @@ final class SummonPanelFirstShowDiagTests: XCTestCase {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.animationBehavior = .none
-        panel.contentView = NSHostingView(rootView: SummonPanelView(model: model))
+        panel.contentView = SummonPanelView(model: model).makeHostingView()
         panel.orderOut(nil)                         // 生产里的「预热」，实为空操作
         panels.append(panel)
         return (panel, model)

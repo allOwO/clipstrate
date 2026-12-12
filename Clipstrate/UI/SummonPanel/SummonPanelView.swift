@@ -6,6 +6,21 @@ import SwiftUI
 struct SummonPanelView: View {
     @ObservedObject var model: SummonPanelModel
 
+    // 进场是整次唤出的状态。懒加载、搜索或异步刷新换入的卡直接采用当前状态，
+    // 不再由每张卡的 onAppear 重新起一条延时动画。第 0 代预热时正常绘制。
+    @State private var enteredEpoch = 0
+    private var cardsVisible: Bool {
+        model.presentationEpoch == 0 || (model.isPanelPresented && enteredEpoch == model.presentationEpoch)
+    }
+
+    /// PanelController 已按屏幕和内容状态显式设置窗口大小。无需在卡片动画的
+    /// 每一帧再向 SwiftUI 询问最小、理想和最大内容尺寸。
+    func makeHostingView() -> NSHostingView<Self> {
+        let host = NSHostingView(rootView: self)
+        host.sizingOptions = []
+        return host
+    }
+
     var body: some View {
         ZStack {
             searchInput
@@ -50,22 +65,16 @@ struct SummonPanelView: View {
                         // 互相融合，保持「独立玻璃卡片」的观感），避免每张卡各起一遍背景采样。
                         GlassEffectContainer(spacing: 0) {
                             LazyHStack(alignment: .bottom, spacing: DS.Metrics.cardSpacing) {
-                                ForEach(Array(model.items.enumerated()), id: \.element.contentHash) { index, item in
+                                ForEach(model.items.enumerated(), id: \.element.contentHash) { index, item in
                                     SummonCardView(
                                         item: item,
                                         index: index,
                                         isSelected: index == model.selectedIndex,
-                                        isActionLayer: index == model.selectedIndex && model.focus != .card,
                                         focusedActionIndex: index == model.selectedIndex ? model.focus.actionIndex : nil,
-                                        blobStore: model.blobStore,
-                                        presentationEpoch: model.presentationEpoch,
-                                        isPanelPresented: model.isPanelPresented,
-                                        isScrolling: model.isScrolling,
-                                        onActivate: { model.activateCard(at: index) },
-                                        onPlainText: { model.activateAction(0) },
-                                        onChop: { model.activateAction(1) },
-                                        onHover: { model.hoverSelect(at: index) }
+                                        model: model,
+                                        isScrolling: model.isScrolling
                                     )
+                                    .equatable()
                                     // 波浪放大（「完整特效」）：纯 visualEffect 变换，不参与
                                     // 布局与命中，选中卡不参与；挂在槽位 frame 之内、卡片
                                     // 视觉组合之外，缩放的是整张玻璃卡。指针在条内按光标算,
@@ -75,10 +84,12 @@ struct SummonPanelView: View {
                                         distanceFromSelection: abs(index - model.selectedIndex),
                                         isScrolling: model.isScrolling
                                     )
+                                    .modifier(CardEntrance(
+                                        index: index, visible: cardsVisible, closing: !model.isPanelPresented
+                                    ))
                                     // 固定高度底对齐槽位：卡片长大只在槽内向上发生，
                                     // 不改变行高、不引起纵向重排或向下过冲。
                                     .frame(height: DS.Metrics.cardSelected.height, alignment: .bottom)
-                                    .id(cardID(item))
                                 }
                             }
                         }
@@ -93,9 +104,7 @@ struct SummonPanelView: View {
                             height: DS.Metrics.cardSelected.height,
                             alignment: .bottomLeading
                         )
-                        // 四周等量留白：把卡片推离视口边界，边上那张卡的阴影不至于一上来
-                        // 就贴着裁剪线。留白本身容不下完整阴影（向下要 60pt），纵向靠下面的
-                        // 横向裁剪放行。
+                        // 让边缘卡片与横向裁剪线保持距离，纵向另做渐隐。
                         .padding(SummonPanelLayout.shadowPadding)
                         // 命中兜底：面板是无边框透明窗口，卡间缝隙 / 未选中卡上方留白
                         // 原本 hitTest 为 nil（点击穿透区）——光标落在缝里滚动手势会被
@@ -105,13 +114,10 @@ struct SummonPanelView: View {
                     }
                 }
                 .scrollIndicators(.hidden)
-                // 只在水平方向裁剪。ScrollView 默认按视口矩形两轴齐裁，而玻璃阴影向下铺到
-                // 卡底以下约 60pt（见 SummonPanelLayout.shadowBleed），于是在卡底下方
-                // shadowPadding 处被切成一条贯穿整条卡片条的横线——白底下尤其扎眼。
-                // 放开纵向：阴影铺进提示胶囊那一带自然淡出（胶囊在 VStack 里后画、盖在阴影上，
-                // 自身不受影响），剩余部分由透明窗口边界收掉。
-                // 保留横向：滚出视口的卡片仍旧不参与合成、不会横向铺到窗口边上。
+                // 横向限制在视口内，纵向放开系统硬裁剪，再让玻璃的长投影在提示胶囊前淡出。
+                // 整个视口共用一个静态遮罩，不给每张卡增加模糊层。
                 .scrollClipDisabled()
+                .mask { CardShadowFade() }
                 .clipShape(HorizontalOnlyClip(verticalBleed: SummonPanelLayout.shadowBleed))
                 // 裁剪形状纵向外扩，命中区域别跟着扩：交互范围钉回视口矩形，
                 // 免得卡片条上下的空白（提示胶囊那一带）把点击吞掉。
@@ -131,11 +137,23 @@ struct SummonPanelView: View {
                 .onScrollPhaseChange { _, newPhase in
                     model.scrollPhaseChanged(isScrolling: newPhase != .idle)
                 }
+                // 唤出时选中与波浪要先回到首卡，不让上轮的选择动画混入本轮进场。
+                .transaction { [resetting = model.isPanelPresented && !cardsVisible] transaction in
+                    if resetting { transaction.disablesAnimations = true }
+                }
+                .onChange(of: model.presentationEpoch, initial: true) { _, epoch in
+                    guard model.isPanelPresented else { return }
+                    // 重新唤出时恢复左侧留白。首次唤出本来就在起点。
+                    if epoch > 1, let first = model.items.first {
+                        proxy.scrollTo(first.contentHash, anchor: .center)
+                    }
+                    enteredEpoch = epoch
+                }
                 .onChange(of: model.selectedIndex) { _, index in
                     // 悬停触发的选中只放大不滚动；键盘导航才滚动定位（瞬时，无滚动动画）。
                     guard model.shouldAutoScrollToSelection(),
                           model.items.indices.contains(index) else { return }
-                    proxy.scrollTo(cardID(model.items[index]), anchor: .center)
+                    proxy.scrollTo(model.items[index].contentHash, anchor: .center)
                 }
             }
             .frame(height: DS.Metrics.cardSelected.height + SummonPanelLayout.shadowPadding * 2)
@@ -151,10 +169,6 @@ struct SummonPanelView: View {
             itemCount: model.items.count,
             selectedIndex: model.selectedIndex
         )
-    }
-
-    private func cardID(_ item: ClipItem) -> String {
-        "\(item.contentHash)-\(model.presentationEpoch)"
     }
 
     private var emptyState: some View {
@@ -188,6 +202,25 @@ struct SummonPanelView: View {
         .glassSurface(cornerRadius: 999)
         .contentShape(Capsule())
         .onTapGesture { model.beginIMEInput() }
+    }
+}
+
+/// 遮罩上下扩展到与 HorizontalOnlyClip 一样大。渐变从卡底描边之外开始，
+/// 保留近处接触阴影，逐渐收掉在相邻卡片下方连成灰带的远端投影。
+struct CardShadowFade: View {
+    private static let start: CGFloat = 4
+    private static let end = SummonPanelLayout.shadowPadding + DS.Metrics.hintPillGap - 2
+
+    var body: some View {
+        let bleed = SummonPanelLayout.shadowBleed
+        let inset = bleed + SummonPanelLayout.shadowPadding
+        let height = DS.Metrics.cardSelected.height + 2 * inset
+        LinearGradient(
+            colors: [.black, .black.opacity(0.35), .clear],
+            startPoint: UnitPoint(x: 0.5, y: 1 - (inset - Self.start) / height),
+            endPoint: UnitPoint(x: 0.5, y: 1 - (inset - Self.end) / height)
+        )
+        .padding(.vertical, -bleed)
     }
 }
 
@@ -275,23 +308,20 @@ private final class SummonSearchTextField: NSTextField {
     }
 }
 
-private struct SummonCardView: View {
+private struct SummonCardView: View, Equatable {
     let item: ClipItem
     let index: Int
     let isSelected: Bool
-    let isActionLayer: Bool
     let focusedActionIndex: Int?
-    let blobStore: BlobStore?
-    let presentationEpoch: Int
-    let isPanelPresented: Bool
-    /// 滚动中换卡频率远高于生长时长，生长曲线要切短档（DS.Anim.cardGrowScrolling）。
+    // 只用来分发操作和访问固定的 blobStore。可变显示状态由外层观察并按值传入。
+    let model: SummonPanelModel
     let isScrolling: Bool
-    let onActivate: () -> Void
-    let onPlainText: () -> Void
-    let onChop: () -> Void
-    let onHover: () -> Void
 
-    @State private var isEntered = false
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.index == rhs.index && lhs.isSelected == rhs.isSelected
+            && lhs.focusedActionIndex == rhs.focusedActionIndex
+            && lhs.isScrolling == rhs.isScrolling && lhs.item == rhs.item
+    }
 
     private var size: CGSize {
         isSelected ? DS.Metrics.cardSelected : DS.Metrics.cardUnselected
@@ -301,7 +331,7 @@ private struct SummonCardView: View {
     /// 动作层聚焦时淡下去，把强调让给动作胶囊自己的描边。
     private var ringOpacity: Double {
         guard isSelected else { return 0 }
-        return isActionLayer ? DS.Metrics.actionLayerRingOpacity : 1
+        return focusedActionIndex == nil ? 1 : DS.Metrics.actionLayerRingOpacity
     }
 
     var body: some View {
@@ -316,15 +346,17 @@ private struct SummonCardView: View {
             }
         }
         .padding(10)
+        // 内层只按目标尺寸排版一次，避免正文、按钮和来源角标在每一帧重新换行。
+        // 外框与描边继续平滑生长，超出动画中间尺寸的内容由下面的圆角轮廓裁掉。
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .animation(nil, value: isSelected)
         .frame(width: size.width, height: size.height, alignment: .topLeading)
         // 内容一律裁到卡片轮廓内（在 glass/描边/阴影之前），任何内容都不外溢。
         .clipShape(RoundedRectangle(cornerRadius: DS.Metrics.cardCornerRadius, style: .continuous))
         // 不给选中卡加灰 tint：选中已由「放大 + 强调色描边」表达；
         // 若再改背景明暗，切换时会明暗跳变、显得刺眼（闪）。
-        .glassSurface(
-            cornerRadius: DS.Metrics.cardCornerRadius,
-            interactive: true
-        )
+        // 已有选中生长与指针波浪，不再让每块玻璃独立追踪同一指针。
+        .glassSurface(cornerRadius: DS.Metrics.cardCornerRadius)
         // 描边**恒定存在**、只动透明度——绝不要写成 `if isSelected { 描边 }`。
         // 条件内容会走插入/移除过渡，而移除的语义是「把视图从布局里摘出去、按它最后一次
         // 的几何继续画」：卡片这边 252×196 缩回 128×126、卡片条重排左移，那圈描边却留在
@@ -349,16 +381,9 @@ private struct SummonCardView: View {
                 : (isScrolling ? DS.Anim.cardGrowScrolling : DS.Anim.cardGrow),
             value: isSelected
         )
-        .opacity(isEntered ? 1 : 0)
-        .offset(y: entranceOffset)
-        .scaleEffect(entranceScale, anchor: .bottom)
         .contentShape(RoundedRectangle(cornerRadius: DS.Metrics.cardCornerRadius, style: .continuous))
-        .onTapGesture(perform: onActivate)
-        .onHover { hovering in if hovering { onHover() } }
-        .onAppear { updateEntrance(animate: presentationEpoch > 0 && isPanelPresented) }
-        .onChange(of: isPanelPresented) { _, presented in
-            if !presented { animateExit() }
-        }
+        .onTapGesture { model.activateCard(at: index) }
+        .onHover { hovering in if hovering { model.hoverSelect(at: index) } }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("第 \(index + 1) 条，\(presentation.typeLabel)，\(presentation.body)")
     }
@@ -399,14 +424,14 @@ private struct SummonCardView: View {
                 item: item,
                 presentation: presentation,
                 isSelected: isSelected,
-                blobStore: blobStore
+                blobStore: model.blobStore
             )
         case .image:
             ImageCardContent(
                 item: item,
                 presentation: presentation,
                 isSelected: isSelected,
-                blobStore: blobStore
+                blobStore: model.blobStore
             )
         case .file:
             FileCardContent(item: item, presentation: presentation, isSelected: isSelected)
@@ -415,40 +440,33 @@ private struct SummonCardView: View {
 
     private var actions: some View {
         HStack(spacing: 6) {
-            ActionCapsule(title: "纯文本", isFocused: focusedActionIndex == 0, action: onPlainText)
-            ActionCapsule(title: "✂︎ 分词", isFocused: focusedActionIndex == 1, action: onChop)
+            ActionCapsule(title: "纯文本", isFocused: focusedActionIndex == 0, action: { model.activateAction(0) })
+            ActionCapsule(title: "✂︎ 分词", isFocused: focusedActionIndex == 1, action: { model.activateAction(1) })
         }
         .padding(.top, 8)
     }
+}
 
-    private var entranceOffset: CGFloat {
-        guard !isEntered, !MotionPolicy.prefersReducedMotion else { return 0 }
-        return DS.Anim.entranceRise
-    }
+/// 动画只作用于外层变换，不随唤出重新创建卡片、图标和媒体加载任务。
+private struct CardEntrance: ViewModifier {
+    let index: Int
+    let visible: Bool
+    let closing: Bool
 
-    private var entranceScale: CGFloat {
-        guard !isEntered, !MotionPolicy.prefersReducedMotion else { return 1 }
-        return DS.Anim.entranceScale
-    }
-
-    private func updateEntrance(animate: Bool) {
-        isEntered = false
-        guard animate else {
-            isEntered = true
-            return
-        }
-        // 错开延时封顶，卡片多时末卡也不至于迟迟才动。
-        let full = Animation.spring(response: 0.30, dampingFraction: 0.82)
+    func body(content: Content) -> some View {
+        let resting = visible || MotionPolicy.prefersReducedMotion
+        // 保留逐卡上浮，缓出到位即停，避免弹簧尾段与第一次扫卡同时更新玻璃轮廓。
+        let enter = Animation.timingCurve(0.2, 0.75, 0.25, 1, duration: 0.20)
             .delay(Double(min(index, 6)) * DS.Anim.entranceStagger)
-        withAnimation(MotionPolicy.animation(full)) {
-            isEntered = true
-        }
-    }
-
-    private func animateExit() {
-        withAnimation(MotionPolicy.animation(.easeIn(duration: DS.Anim.closeDuration))) {
-            isEntered = false
-        }
+        let exit = Animation.easeIn(duration: DS.Anim.closeDuration)
+        // 预热 → 首次唤出先无动画复位，再由 enteredEpoch 触发进场。
+        let animation: Animation? = visible ? MotionPolicy.animation(enter)
+            : (closing ? MotionPolicy.animation(exit) : nil)
+        content
+            .opacity(visible ? 1 : 0)
+            .offset(y: resting ? 0 : DS.Anim.entranceRise)
+            .scaleEffect(resting ? 1 : DS.Anim.entranceScale, anchor: .bottom)
+            .animation(animation, value: visible)
     }
 }
 

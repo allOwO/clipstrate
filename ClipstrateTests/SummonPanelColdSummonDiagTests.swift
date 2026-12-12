@@ -10,8 +10,8 @@ import XCTest
 /// 「先按上一次的快照把面板摆好、显示出来，再等刷新结果回来替换 items」。
 ///
 /// 连续唤出时刷新结果与快照一致，替换在视觉上是空操作，所以平时看不见。空闲很久之后：
-///   1) 期间捕获了新剪贴板 → contentHash 变了 → ForEach 身份churn → 新卡 onAppear
-///      → 错开的进场 spring **重放一遍**（只有变动的那几张，其余不动，观感很怪）；
+///   1) 期间捕获了新剪贴板 → contentHash 变了 → 旧实现中新卡 onAppear 重放进场。
+///      现在入场由整次唤出触发，新数据落地不再改变进场代数。
 ///   2) 条数也变了 → onLayoutChange → panel.setFrame → **窗口可见地改尺寸**；
 ///   3) 冷库读盘（page cache 已被清）要 200–300ms，于是这一切落在面板显示之后
 ///      两三百毫秒，正是用户描述的时长。
@@ -82,28 +82,24 @@ final class SummonPanelColdSummonDiagTests: XCTestCase {
                           "items 被换成了不同的 contentHash 集合")
     }
 
-    /// 钉「卡片身份churn → 进场动画重放」：新旧快照的 cardID 集合不同，
-    /// 差集就是会跑一遍 onAppear 进场 spring 的卡。
-    func testChangedItemsGetFreshCardIdentityAndReplayEntrance() async throws {
+    func testLateRefreshDoesNotRestartPresentation() async throws {
         try await insert(3, prefix: "old")
         let model = SummonPanelModel(historyStore: store)
         model.prewarm()
         await waitForItems(model, toReach: 3)
-
-        model.beginPresentation()
-        let epoch = model.presentationEpoch
-        let idsBefore = Set(model.items.map { "\($0.contentHash)-\(epoch)" })
+        let ids = Set(model.items.map(\.contentHash))
 
         try await insert(2, prefix: "new")
-        model.beginPresentation()                        // 第二次唤出（epoch 再 +1）
+        model.beginPresentation()
+        let epoch = model.presentationEpoch
         await waitForItems(model, toReach: 5)
-        let idsAfter = Set(model.items.map { "\($0.contentHash)-\(model.presentationEpoch)" })
-
-        // 面板可见期间新出现的 cardID：这些卡会跑 onAppear → updateEntrance(animate: true)。
-        XCTAssertFalse(idsAfter.subtracting(idsBefore).isEmpty,
-                       "刷新引入了新的 cardID → 这些卡会在面板已可见后重放进场动画")
-        XCTAssertTrue(model.isPanelPresented,
-                      "进场动画的 animate 条件是 presentationEpoch>0 && isPanelPresented，此时两者都成立")
+        XCTAssertEqual(model.items.count, 5)
+        XCTAssertTrue(ids.isSubset(of: Set(model.items.map(\.contentHash))))
+        XCTAssertEqual(model.presentationEpoch, epoch)
+        model.endPresentation()
+        model.beginPresentation()
+        XCTAssertEqual(model.presentationEpoch, epoch + 1)
+        model.tearDown()
     }
 
     /// 修复回归：捕获后（面板隐藏时）刷新快照，唤出时的 refresh 就是空操作——

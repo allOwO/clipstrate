@@ -52,7 +52,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.animationBehavior = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.delegate = self
-        panel.contentView = NSHostingView(rootView: SummonPanelView(model: model))
+        panel.contentView = SummonPanelView(model: model).makeHostingView()
         model.onLayoutChange = { [weak self] in self?.updateLayout() }
         model.onIMEInputRequested = { [weak self] in self?.activateIMEInput() }
         model.onRequestClose = { [weak self] in self?.hide() }
@@ -71,9 +71,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// 玻璃在 WindowServer 侧的首次合成，只会更贵。
     ///
     /// 不挪到屏外做：离屏窗口的合成器工作量不完整，玻璃采样预热不到。alpha 0 + 忽略鼠标
-    /// 这一帧用户既看不见也点不到。预热帧 `isPanelPresented` 仍是 false，卡片按
-    /// `animate: false` 直接落位，不会白跑一遍进场 spring；唤出时 cardID 带的 epoch 变了，
-    /// 卡片照常重建并播进场动画。
+    /// 这一帧用户既看不见也点不到。第 0 代卡片直接落位，唤出时复用预热的视图，
+    /// 只由新的 presentationEpoch 触发入场变换。
     private func prewarmRender() {
         guard !isPrewarmed else { return }
         isPrewarmed = true

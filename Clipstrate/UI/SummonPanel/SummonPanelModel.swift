@@ -92,6 +92,7 @@ final class SummonPanelModel: ObservableObject {
         // 面板常出现在光标处，卡片会「自己跑到指针下」；以当前指针位置起算，
         // 唤出瞬间的悬停不算用户意图，默认选中仍是第一条。
         lastHoverLocation = NSEvent.mouseLocation
+        suppressNextAutoScroll = false
         isScrolling = false
         presentationEpoch &+= 1
         // 设置与「减弱动态」在唤出时快照；面板显示期间改设置下次唤出生效。
@@ -371,7 +372,8 @@ final class SummonPanelModel: ObservableObject {
         refreshTask = Task { [weak self, historyStore] in
             do {
                 let page = try await historyStore.page(limit: Settings.panelItemCount)
-                guard !Task.isCancelled, let self else { return }
+                // 预热快照未变时避免在进场期间再次发布整页和选中状态。
+                guard !Task.isCancelled, let self, !isSearching, page != items else { return }
                 let previousCount = items.count
                 items = page
                 selectedIndex = min(selectedIndex, max(0, page.count - 1))

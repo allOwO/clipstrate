@@ -16,6 +16,31 @@ final class SummonPanelShadowClipTests: XCTestCase {
     /// 阴影需要的向下空间：原型变体 C 选中卡 `0 28px 64px` ≈ 卡底以下 60pt。
     private let requiredDepth: CGFloat = 60
 
+    /// 单独光栅化遮罩，检查投影连续变淡、卡身与选中描边没有被削弱。
+    func testShadowFadesBetweenCardAndHint() throws {
+        let padding = SummonPanelLayout.shadowPadding
+        let bleed = SummonPanelLayout.shadowBleed
+        let viewport = DS.Metrics.cardSelected.height + 2 * padding
+        let mask = CardShadowFade()
+            .frame(width: 32, height: viewport)
+            .padding(.vertical, bleed)
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(ImageRenderer(content: mask).cgImage))
+        let bottom = Int(bleed + viewport - padding)
+        func alpha(_ depth: Int) throws -> CGFloat {
+            try XCTUnwrap(bitmap.colorAt(x: 16, y: bottom + depth)).alphaComponent
+        }
+
+        XCTAssertEqual(try alpha(-10), 1, accuracy: 0.01)
+        XCTAssertEqual(try alpha(2), 1, accuracy: 0.01)
+        let near = try alpha(8)
+        let mid = try alpha(16)
+        let far = try alpha(24)
+        XCTAssertGreaterThan(near, mid)
+        XCTAssertGreaterThan(mid, far)
+        XCTAssertGreaterThan(far, 0)
+        XCTAssertEqual(try alpha(Int(padding + DS.Metrics.hintPillGap)), 0, accuracy: 0.01)
+    }
+
     func testNoClipBoundaryWithinShadowDepthBelowCards() throws {
         let model = SummonPanelModel(historyStore: nil, initialItems: makeItems(50))
         let window = try mountPanel(model: model, width: 1_000)
@@ -114,7 +139,7 @@ final class SummonPanelShadowClipTests: XCTestCase {
         window.backgroundColor = .clear
         window.hasShadow = false
         window.animationBehavior = .none
-        window.contentView = NSHostingView(rootView: SummonPanelView(model: model))
+        window.contentView = SummonPanelView(model: model).makeHostingView()
 
         model.beginPresentation()
         window.orderFrontRegardless()
