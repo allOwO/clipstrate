@@ -14,19 +14,68 @@ struct PopoverView: View {
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            cardFlow
-            Divider()
-            footer
+        ZStack {
+            let browsing = model.previewItem == nil && model.clearState == .idle
+            VStack(spacing: 0) {
+                header
+                if model.showsFilters {
+                    HistoryFilterBar(
+                        filter: Binding(get: { model.filter }, set: { model.setFilter($0) }),
+                        store: model.historyStore, close: { model.toggleFilters() }
+                    )
+                    .padding(.bottom, 6)
+                }
+                Divider()
+                cardFlow
+                Divider()
+                footer
+            }
+            .opacity(browsing ? 1 : 0)
+            .allowsHitTesting(browsing)
+            .disabled(!browsing)
+            .accessibilityHidden(!browsing)
+            .onChange(of: browsing, initial: true) { _, active in searchFocused = active }
+
+            if let item = model.previewItem {
+                HistoryPreview(item: item, query: model.resultQuery, store: model.historyStore, blobs: blobStore,
+                               actionTitle: "复制", activate: { model.copy(item) },
+                               move: model.items.count > 1 ? { model.movePreview(by: $0) } : nil,
+                               close: { model.togglePreview() })
+                    .id(item.contentHash)
+            } else if model.clearState != .idle {
+                clearConfirmation
+            }
         }
         .frame(width: Self.width, height: Self.height)
         .glassSurface(cornerRadius: 18)
-        .task {
-            // 面板常驻复用，这里一生只跑一次，仅作启动预热；每次显示的重载在 PopoverController.show()。
-            await model.reload()
-            searchFocused = true
+    }
+
+    @ViewBuilder
+    private var clearConfirmation: some View {
+        switch model.clearState {
+        case .confirming:
+            VStack(spacing: 12) {
+                Image(systemName: "trash").font(.title).foregroundStyle(.secondary)
+                Text("清空全部本地历史？").font(.headline)
+                Text("包含置顶和堆栈中的记录，忽略当前筛选。此操作无法撤销。\n系统剪贴板、原文件和已有备份不受影响。")
+                    .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                HStack(spacing: 14) {
+                    Button("取消") { model.cancelTransientUI() }
+                    Button("确认清理", role: .destructive) {
+                        Task { [weak model] in await model?.confirmClear() }
+                    }
+                }
+                .padding(.top, 6)
+            }
+        case .clearing:
+            ProgressView("正在清理…")
+        case .failed:
+            VStack {
+                Text("清理失败，请稍后重试。")
+                Button("返回") { model.cancelTransientUI() }
+            }
+        case .idle:
+            EmptyView()
         }
     }
 
@@ -34,15 +83,23 @@ struct PopoverView: View {
         HStack(spacing: 12) {
             Text("Clipstrate").font(.headline)
             Spacer()
+            Button(action: { model.toggleFilters() }) {
+                Label("筛选", systemImage: model.showsFilters
+                    ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(model.showsFilters ? Color.accentColor : Color.secondary)
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                TextField("搜索", text: $model.query)
+                TextField("搜索", text: Binding(get: { model.query }, set: {
+                    model.query = $0
+                    model.queryDidChange()
+                }))
                     .textFieldStyle(.plain)
                     .frame(width: 220)
                     .focused($searchFocused)
-                    .onChange(of: model.query) { _, _ in model.queryDidChange() }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -55,23 +112,33 @@ struct PopoverView: View {
     private var cardFlow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: DS.Metrics.cardSpacing) {
-                ForEach(Array(model.items.enumerated()), id: \.element.contentHash) { index, item in
-                    PopoverCard(item: item, blobStore: blobStore)
-                        .onTapGesture { model.copy(item) }
-                        .onAppear {
-                            if index >= model.items.count - 3 {
-                                Task { await model.loadNextPage() }
-                            }
+                ForEach(model.items.enumerated(), id: \.element.contentHash) { index, item in
+                    Button(action: { model.copy(item) }) {
+                        PopoverCard(item: item, blobStore: blobStore, query: model.resultQuery)
+                    }
+                    .buttonStyle(.plain)
+                    .overlay(alignment: .topTrailing) {
+                        PreviewButton { model.togglePreview(item) }
+                    }
+                    .onHover { entered in
+                        if entered { model.hoveredHash = item.contentHash }
+                        else if model.hoveredHash == item.contentHash { model.hoveredHash = nil }
+                    }
+                    .onAppear {
+                        if index >= model.items.count - 3 {
+                            Task { [weak model] in await model?.loadNextPage() }
                         }
+                    }
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, model.showsFilters ? 4 : 12)
         }
+        .id(model.resultsID)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay {
             if model.items.isEmpty {
-                Text(model.query.isEmpty ? "暂无历史" : "无匹配")
+                Text(model.query.isEmpty && !model.filter.isActive ? "暂无历史" : "无匹配")
                     .foregroundStyle(.secondary)
             }
         }
@@ -83,6 +150,9 @@ struct PopoverView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             Spacer()
+            FooterButton(title: "全部清理", systemImage: "trash", action: { model.requestClear() })
+                .disabled(model.totalCount == 0 || blobStore == nil)
+            Divider().frame(height: 12)
             FooterButton(title: "设置", systemImage: "gearshape", action: onSettings)
             FooterButton(title: "关于", systemImage: "info.circle", action: onAbout)
         }
@@ -127,19 +197,25 @@ private struct PopoverCard: View {
     let item: ClipItem
     let blobStore: BlobStore?
 
+    let query: String
     @State private var thumbnail: CGImage?
 
-    private var presentation: ClipCardPresentation { ClipCardPresentation(item: item) }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(presentation.typeLabel)
-                .font(DS.Typography.cardTypeLabel)
-                .foregroundStyle(.secondary)
-            content
+        let presentation = ClipCardPresentation(item: item)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Text(presentation.typeLabel)
+                    .font(DS.Typography.cardTypeLabel)
+                Text(ClipTime.relative(item.lastUsedAt))
+                    .font(.system(size: 10))
+                    .lineLimit(1)
+            }
+            .padding(.trailing, 22)
+            .foregroundStyle(.secondary)
+            content(presentation)
             Spacer(minLength: 0)
             if let source = presentation.sourceName {
-                Text(source)
+                SearchHighlight.text(source, query: query)
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
@@ -156,26 +232,29 @@ private struct PopoverCard: View {
     }
 
     @ViewBuilder
-    private var content: some View {
+    private func content(_ presentation: ClipCardPresentation) -> some View {
         switch item.kind {
         case .text:
-            Text(presentation.body)
+            SearchHighlight.text(item.searchExcerpt ?? presentation.body, query: query)
                 .font(DS.Typography.cardBody)
                 .lineLimit(4)
         case .image:
+            if !query.isEmpty {
+                SearchHighlight.text(presentation.body, query: query).font(.caption).lineLimit(1)
+            }
             if let thumbnail {
                 Image(decorative: thumbnail, scale: 1)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: 88)
+                    .frame(maxWidth: .infinity, maxHeight: query.isEmpty ? 84 : 62)
             } else {
                 Image(systemName: presentation.symbolName)
                     .font(.system(size: 28, weight: .light))
                     .foregroundStyle(.secondary)
             }
         case .file:
-            Text(presentation.body)
+            SearchHighlight.text(item.searchExcerpt ?? presentation.body, query: query)
                 .font(DS.Typography.cardBody)
                 .lineLimit(3)
         }

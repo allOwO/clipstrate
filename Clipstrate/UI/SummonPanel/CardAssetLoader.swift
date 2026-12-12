@@ -43,6 +43,11 @@ final class CardAssetLoader: @unchecked Sendable {
         pressureSource = source
     }
 
+    func removeCachedPreviews() {
+        thumbnails.removeAllObjects()
+        richDocuments.removeAllObjects()
+    }
+
     func thumbnail(named name: String, store: BlobStore) async -> CGImage? {
         if let cached = thumbnails.object(forKey: name as NSString) { return cached }
         let boxed: SendableCGImage? = await Task.detached(priority: .userInitiated) { [thumbnails] in

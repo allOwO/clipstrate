@@ -8,14 +8,16 @@ final class PopoverController: NSObject, NSWindowDelegate {
     private let panel: NSPanel
     let model: PopoverModel                          // internal：测试观察加载状态
     private var globalClickMonitor: Any?
+    private var keyMonitor: Any?
+    private var reloadTask: Task<Void, Never>?
     private(set) var isVisible = false
 
     var onSettings: () -> Void = {}
     var onAbout: () -> Void = {}
 
     init(historyStore: HistoryStore?, blobStore: BlobStore?) {
-        model = PopoverModel(historyStore: historyStore)
-        panel = NSPanel(
+        model = PopoverModel(historyStore: historyStore, blobs: blobStore)
+        panel = HistoryPanel(
             contentRect: NSRect(x: 0, y: 0, width: PopoverView.width, height: PopoverView.height),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -33,15 +35,20 @@ final class PopoverController: NSObject, NSWindowDelegate {
         panel.animationBehavior = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.delegate = self
+    }
 
+    /// 菜单栏面板第一次使用时再创建内容，启动时不重复加载另一份历史。
+    private func mountIfNeeded() {
+        guard !(panel.contentView is NSHostingView<PopoverView>) else { return }
         let root = PopoverView(
             model: model,
-            blobStore: blobStore,
+            blobStore: model.blobs,
             onSettings: { [weak self] in self?.hide(); self?.onSettings() },
             onAbout: { [weak self] in self?.hide(); self?.onAbout() }
         )
-        panel.contentView = NSHostingView(rootView: root)
-        panel.orderOut(nil)
+        let host = NSHostingView(rootView: root)
+        host.sizingOptions = []
+        panel.contentView = host
     }
 
     func setCopyHandler(_ handler: @escaping (ClipItem) -> Void) {
@@ -71,9 +78,11 @@ final class PopoverController: NSObject, NSWindowDelegate {
             origin.y = max(origin.y, visible.minY + 8)
         }
         panel.setFrameOrigin(origin)
-        // 面板常驻复用，视图的 `.task` 一生只跑一次（仅预热）：每次显示都在此重载首页与统计，
-        // 否则第二次打开起只剩 hide() 裁剪后的旧列表与过期统计。
-        Task { await model.reload() }
+        mountIfNeeded()
+        reloadTask = Task { [weak model] in
+            guard !Task.isCancelled else { return }
+            await model?.reload()
+        }
         panel.orderFrontRegardless()
         panel.makeKey()                              // 允许搜索框接收键盘输入
         installMonitors()
@@ -84,8 +93,10 @@ final class PopoverController: NSObject, NSWindowDelegate {
         guard isVisible else { return }
         removeMonitors()
         isVisible = false
+        let previewOpen = model.previewItem != nil
+        model.trimToFirstPage()
+        if previewOpen { panel.contentView?.layoutSubtreeIfNeeded() }
         panel.orderOut(nil)
-        model.trimToFirstPage()       // 裁掉累积分页，关闭期间只留首页的量
     }
 
     /// App 终止时显式拆除（零泄露清单）。
@@ -97,12 +108,33 @@ final class PopoverController: NSObject, NSWindowDelegate {
     }
 
     private func installMonitors() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.window === panel,
+                  (panel.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return event }
+            if event.keyCode == 53 {
+                if !model.cancelTransientUI() { hide() }
+                return nil
+            }
+            if model.previewItem != nil, event.keyCode == 123 || event.keyCode == 124 {
+                model.movePreview(by: event.keyCode == 123 ? -1 : 1)
+                return nil
+            }
+            if event.keyCode == 16, event.modifierFlags.contains(.command) {
+                model.togglePreview()
+                return nil
+            }
+            return event
+        }
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             self?.hide()
         }
     }
 
     private func removeMonitors() {
+        reloadTask?.cancel()
+        reloadTask = nil
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
         if let globalClickMonitor { NSEvent.removeMonitor(globalClickMonitor) }
         globalClickMonitor = nil
     }
@@ -112,4 +144,8 @@ final class PopoverController: NSObject, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) {
         hide()
     }
+}
+
+private final class HistoryPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
 }

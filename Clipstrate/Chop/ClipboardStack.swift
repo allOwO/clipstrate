@@ -11,6 +11,7 @@ actor ClipboardStack {
     private var enabled = false
     private var items: [ClipItem] = []
     private var head = 0
+    private var clearedThrough: Int64 = 0
 
     func state() -> State {
         State(isEnabled: enabled, count: items.count - head)
@@ -35,8 +36,16 @@ actor ClipboardStack {
     @discardableResult
     func enqueue(_ item: ClipItem) -> Bool {
         guard enabled else { return false }
+        if let id = item.id, id <= clearedThrough { return false }
         items.append(item)
         return true
+    }
+
+    /// 不关闭堆栈模式。只移除该次清理之前的记录，保留随后新入库的条目。
+    func discardHistory(through id: Int64) {
+        clearedThrough = max(clearedThrough, id)
+        items = items.dropFirst(head).filter { ($0.id ?? 0) > clearedThrough }
+        head = 0
     }
 
     /// 固定 FIFO：最早入栈的条目最先弹出。

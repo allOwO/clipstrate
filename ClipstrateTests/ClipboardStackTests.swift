@@ -51,3 +51,21 @@ final class ClipboardStackTests: XCTestCase {
         ClipItem(kind: .text, plainText: text, contentHash: text)
     }
 }
+
+extension ClipboardStackTests {
+    func testClearingDiscardsOnlyCommittedHistoryAndRejectsLateCallbacks() async {
+        let stack = ClipboardStack()
+        await stack.setEnabled(true)
+        var old = item("old")
+        old.id = 4
+        var new = item("new")
+        new.id = 6
+        _ = await stack.enqueue(old)
+        _ = await stack.enqueue(new)
+        await stack.discardHistory(through: 5)
+        let accepted = await stack.enqueue(old)
+        XCTAssertFalse(accepted)
+        let remaining = await stack.dequeue()
+        XCTAssertEqual(remaining, new)
+    }
+}

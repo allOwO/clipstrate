@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import Clipstrate
 
@@ -90,5 +91,56 @@ final class PopoverControllerTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTFail("等待超时：\(what)")
+    }
+}
+
+extension PopoverControllerTests {
+    /// 单独挂载临时库的界面，验证眼睛、正文和清理入口互不串用。
+    func testMousePreviewCopyAndConfirmation() async throws {
+        let blobs = try BlobStore(blobsDir: tempDir.appendingPathComponent("blobs"),
+                                  thumbsDir: tempDir.appendingPathComponent("thumbs"))
+        let model = PopoverModel(historyStore: store, blobs: blobs)
+        var copied = 0
+        model.onCopy = { _ in copied += 1 }
+        await model.reload()
+        let panel = NSPanel(contentRect: NSRect(x: 80, y: 80, width: PopoverView.width, height: PopoverView.height),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: PopoverView(model: model, blobStore: blobs))
+        host.sizingOptions = []
+        panel.contentView = host
+        panel.orderFrontRegardless()
+        defer { panel.orderOut(nil); model.tearDown() }
+        try await Task.sleep(for: .milliseconds(300))
+
+        func click(_ x: CGFloat, _ y: CGFloat) async throws {
+            for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: NSPoint(x: x, y: y), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                ))
+                NSApp.sendEvent(event)
+                try await Task.sleep(for: .milliseconds(80))
+            }
+        }
+        try await click(80, 150)
+        XCTAssertEqual(copied, 1)
+        copied = 0
+        try await click(147, 201)
+        XCTAssertNotNil(model.previewItem)
+        XCTAssertEqual(copied, 0)
+        model.cancelTransientUI()
+        try await Task.sleep(for: .milliseconds(320))
+        try await click(80, 150)
+        XCTAssertEqual(copied, 1)
+        try await click(430, 18)
+        XCTAssertEqual(model.clearState, .confirming)
+        let count = try await store.count()
+        XCTAssertEqual(count, 3, "首次点击不得清除任何记录")
+        model.cancelTransientUI()
+        try await Task.sleep(for: .milliseconds(320))
+        try await click(310, 274)
+        XCTAssertTrue(model.showsFilters)
     }
 }

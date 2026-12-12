@@ -1,56 +1,88 @@
 import SwiftUI
 
-/// Popover 主界面的数据源（01 §5）：横向卡片流 keyset 分页（每页 50）、常驻搜索框
-/// 防抖 150ms、底部统计。DB 读取全 async；点击条目走 `onCopy`（复制到剪贴板顶部）。
+/// 菜单栏面板。查询、分页、关闭与清理共用 revision，未完成的旧请求不能写回新列表。
 @MainActor
 final class PopoverModel: ObservableObject {
+    enum ClearState { case idle, confirming, clearing, failed }
+
     @Published private(set) var items: [ClipItem] = []
     @Published var query = ""
+    @Published private(set) var resultQuery = ""
+    @Published private(set) var filter = HistoryFilter()
+    @Published private(set) var showsFilters = false
+    @Published private(set) var previewItem: ClipItem?
+    @Published private(set) var clearState = ClearState.idle
     @Published private(set) var totalCount = 0
     @Published private(set) var totalBytes: Int64 = 0
     @Published private(set) var isLoadingPage = false
+    @Published private(set) var resultsID = 0
 
-    /// 点击条目回调（复制到剪贴板顶部 + toast，由 App 层接 PasteService）。
     var onCopy: ((ClipItem) -> Void)?
+    var onCleared: ((Int64) -> Void)?
+    var hoveredHash: String?
+    let historyStore: HistoryStore?
+    let blobs: BlobStore?
 
-    private let historyStore: HistoryStore?
     private let pageSize = 50
-    private var canPaginate = true
+    private var revision = 0
+    private var canPaginate = false
     private var searchTask: Task<Void, Never>?
 
-    init(historyStore: HistoryStore?) {
+    init(historyStore: HistoryStore?, blobs: BlobStore? = nil) {
         self.historyStore = historyStore
+        self.blobs = blobs
     }
 
-    /// 打开 Popover 时调用：回到全量首页 + 刷新统计。
+    private func invalidateRequests() {
+        revision &+= 1
+        searchTask?.cancel()
+        searchTask = nil
+        isLoadingPage = false
+        canPaginate = false
+        hoveredHash = nil
+    }
+
     func reload() async {
+        guard clearState != .clearing else { return }
         query = ""
+        showsFilters = false
+        filter = HistoryFilter()
+        previewItem = nil
+        clearState = .idle
         await loadFirstPage()
         await refreshStats()
     }
 
     func loadFirstPage() async {
-        guard let historyStore else { return }
-        canPaginate = true
-        let page = (try? await historyStore.page(limit: pageSize)) ?? []
-        items = page
-        canPaginate = page.count == pageSize
+        invalidateRequests()
+        await performSearch()
     }
 
-    /// 滚到末尾时加载下一页（仅全量态、还有更多、未在加载中）。
     func loadNextPage() async {
-        guard let historyStore, canPaginate, query.isEmpty, !isLoadingPage,
-              let last = items.last else { return }
+        guard let historyStore, canPaginate, !isLoadingPage, let last = items.last else { return }
+        let request = revision
         isLoadingPage = true
-        let next = (try? await historyStore.page(after: last, limit: pageSize)) ?? []
-        items.append(contentsOf: next)
+        let next = (try? await historyStore.search(query, filter: filter, after: last, limit: pageSize)) ?? []
+        guard request == revision else { return }
+        let ids = Set(items.map(\.contentHash))
+        items.append(contentsOf: next.filter { !ids.contains($0.contentHash) })
         canPaginate = next.count == pageSize
         isLoadingPage = false
     }
 
-    /// 查询变化：防抖 150ms 后搜索（01 §5）。空查询回到全量首页。
+    func toggleFilters() {
+        showsFilters.toggle()
+        if !showsFilters { setFilter(HistoryFilter()) }
+    }
+
+    func setFilter(_ value: HistoryFilter) {
+        guard value != filter else { return }
+        filter = value
+        queryDidChange()
+    }
+
     func queryDidChange() {
-        searchTask?.cancel()
+        invalidateRequests()
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
@@ -59,36 +91,94 @@ final class PopoverModel: ObservableObject {
     }
 
     func performSearch() async {
-        guard let historyStore else { return }
+        guard let historyStore, clearState != .clearing else { return }
+        let request = revision
         let q = query
-        let results = (try? await historyStore.search(q, limit: pageSize)) ?? []
-        guard q == query else { return }            // 期间又改了查询词，丢弃过期结果
+        let results = (try? await historyStore.search(q, filter: filter, limit: pageSize)) ?? []
+        guard !Task.isCancelled, request == revision, q == query else { return }
         items = results
-        canPaginate = q.isEmpty && results.count == pageSize
+        resultQuery = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        canPaginate = results.count == pageSize
+        resultsID &+= 1
     }
 
     func refreshStats() async {
         guard let historyStore else { return }
-        totalCount = (try? await historyStore.count()) ?? 0
-        totalBytes = (try? await historyStore.totalByteSize()) ?? 0
+        let count = (try? await historyStore.count()) ?? 0
+        let bytes = (try? await historyStore.totalByteSize()) ?? 0
+        guard !Task.isCancelled, clearState != .clearing else { return }
+        totalCount = count
+        totalBytes = bytes
+    }
+
+    func togglePreview(_ item: ClipItem? = nil) {
+        guard clearState == .idle else { return }
+        if previewItem != nil {
+            previewItem = nil
+        } else {
+            previewItem = item ?? items.first { $0.contentHash == hoveredHash } ?? items.first
+        }
+    }
+
+    func movePreview(by delta: Int) {
+        guard let previewItem, let index = items.firstIndex(where: { $0.contentHash == previewItem.contentHash })
+        else { return }
+        let next = (index + delta + items.count) % items.count
+        self.previewItem = items[next]
+        if next >= items.count - 3 {
+            Task { [weak self] in await self?.loadNextPage() }
+        }
     }
 
     func copy(_ item: ClipItem) {
+        guard clearState == .idle else { return }
         onCopy?(item)
     }
 
-    func tearDown() {
-        searchTask?.cancel()
-        searchTask = nil
-        items = []
-        canPaginate = true
+    func requestClear() {
+        guard clearState == .idle, totalCount > 0, blobs != nil else { return }
+        previewItem = nil
+        clearState = .confirming
     }
 
-    /// Popover 收起时裁剪累积的分页条目（`loadNextPage` 会一路 append），避免关闭期间长期常驻；
-    /// 保留首页的量，重开先显示上次内容、随即由 `PopoverController.show()` 的 `reload()` 刷新，
-    /// 避免闪"暂无历史"。
+    @discardableResult
+    func cancelTransientUI() -> Bool {
+        if previewItem != nil { previewItem = nil; return true }
+        if clearState == .clearing { return true }
+        if clearState != .idle { clearState = .idle; return true }
+        return false
+    }
+
+    /// 确认针对全库，与当前关键词和筛选无关。已确认的清理不随窗口收起中断。
+    func confirmClear() async {
+        guard clearState == .confirming, let historyStore, let blobs else { return }
+        clearState = .clearing
+        invalidateRequests()
+        do {
+            let lastID = try await historyStore.clearHistory(blobs: blobs)
+            items = []
+            totalCount = 0
+            totalBytes = 0
+            onCleared?(lastID)
+            clearState = .idle
+            await reload()
+        } catch {
+            Log.menuBar.error("清理历史失败：\(String(describing: error), privacy: .private)")
+            clearState = .failed
+        }
+    }
+
+    func tearDown() {
+        invalidateRequests()
+        previewItem = nil
+        items = []
+        onCopy = nil
+        onCleared = nil
+    }
+
     func trimToFirstPage() {
+        invalidateRequests()
+        cancelTransientUI()
         if items.count > pageSize { items = Array(items.prefix(pageSize)) }
-        canPaginate = true
     }
 }

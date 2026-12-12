@@ -78,3 +78,54 @@ final class PopoverModelTests: XCTestCase {
         XCTAssertEqual(model.totalCount, 5)
     }
 }
+
+extension PopoverModelTests {
+    func testClearRequiresFreshConfirmationAndIgnoresFilter() async throws {
+        let blobs = try BlobStore(blobsDir: tempDir.appendingPathComponent("blobs"),
+                                  thumbsDir: tempDir.appendingPathComponent("thumbs"))
+        model = PopoverModel(historyStore: store, blobs: blobs)
+        try await seed(5)
+        await model.reload()
+        var clears = 0
+        model.onCleared = { _ in clears += 1 }
+        model.requestClear()
+        XCTAssertEqual(model.clearState, .confirming)
+        XCTAssertTrue(model.cancelTransientUI())
+        await model.confirmClear()
+        XCTAssertEqual(model.items.count, 5)
+        model.requestClear()
+        model.trimToFirstPage()
+        await model.confirmClear()
+        let count = try await store.count()
+        XCTAssertEqual(count, 5)
+        model.query = "item-4"
+        await model.performSearch()
+        XCTAssertEqual(model.items.count, 1)
+        model.requestClear()
+        await model.confirmClear()
+        await model.confirmClear()
+        XCTAssertEqual(clears, 1)
+        XCTAssertEqual(model.totalCount, 0)
+        XCTAssertEqual(model.totalBytes, 0)
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertEqual(model.query, "")
+        XCTAssertEqual(model.clearState, .idle)
+    }
+
+    func testFilteredPaginationAndPreviewDoNotCopy() async throws {
+        try await seed(65)
+        model.toggleFilters()
+        model.setFilter(HistoryFilter(category: .text))
+        model.query = "item-"
+        model.queryDidChange()
+        try await Task.sleep(for: .milliseconds(260))
+        XCTAssertEqual(model.items.count, 50)
+        await model.loadNextPage()
+        XCTAssertEqual(model.items.count, 65)
+        model.onCopy = { _ in XCTFail("打开预览不能写入剪贴板") }
+        model.togglePreview(model.items.last)
+        XCTAssertEqual(model.previewItem?.contentHash, "h1")
+        model.trimToFirstPage()
+        XCTAssertNil(model.previewItem)
+    }
+}

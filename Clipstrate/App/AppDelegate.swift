@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // 〔P1〕忽略名单与堆栈（01 §7.3 / §10）。
     let ignoreListStore = IgnoreListStore.makeDefault()
     private let clipboardStack = ClipboardStack()
+    private var clearedThrough: Int64 = 0
     private var settingsWindowController: SettingsWindowController?
     /// 滚动事件营救（macOS 26 滚动事件坐标损坏导致拖动冻结的工作区，见类型注释）。
     private let scrollRescue = ScrollEventRescue()
@@ -38,9 +39,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 设置项默认值必须在任何读取之前注册（02 §5 基线）。
         Settings.registerDefaults()
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-            synchronizeLaunchAtLogin()
-        }
+        // 单测用独立数据库与粘贴板，测试宿主不启动真实历史的轮询、清理和备份。
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        synchronizeLaunchAtLogin()
 
         statusItemController = StatusItemController()
         scrollRescue.install()
@@ -56,7 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.setPasteHandler { [weak panel, weak paste] item, plainText, source in
             Task { @MainActor [weak panel, weak paste] in
                 guard let paste else { return }
-                // 数字键走「按下后」设置，⏎/点击走「双击/回车」设置（01 §3.5）。
+                // 数字键走「按下后」设置，⏎/点击走「单击/回车」设置（01 §3.5）。
                 let action = source == .press ? Settings.pressAction : Settings.returnAction
                 // 面板是 key window：要自动粘贴，须先收起面板把 key 焦点交回原 App，
                 // 否则合成的 ⌘V 会落在面板上（只复制不粘）。
@@ -104,6 +105,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 菜单栏 Popover：左键图标弹出，右键弹菜单（设置…/关于/退出）。
         let popover = PopoverController(historyStore: historyStore, blobStore: blobStore)
         popoverController = popover
+        popover.model.onCleared = { [weak self] lastID in
+            guard let self else { return }
+            clearedThrough = max(clearedThrough, lastID)
+            panelController?.historyCleared()
+            entityHUDController?.dismiss()
+            CardAssetLoader.shared.removeCachedPreviews()
+            Task { [clipboardStack] in await clipboardStack.discardHistory(through: lastID) }
+            scheduleAutomaticBackup(.history)
+        }
         statusItemController?.onLeftClick = { [weak self, weak popover] button in
             // 顺带重算黄点：覆盖启动后授权被撤销、watch 循环已退出的情况。
             self?.refreshAttention()
@@ -213,6 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 堆栈开启时入栈（enqueue 内部判 enabled）；文本条目再做实体检测弹 EntityHUD（01 §4.1 B / §10）。
     private func handleCaptured(_ item: ClipItem) {
+        if let id = item.id, id <= clearedThrough { return }
         Task { [clipboardStack] in await clipboardStack.enqueue(item) }
         // 面板隐藏时顺手刷新它的快照：否则这条新条目要等下次唤出、在面板已经显示出来
         // 之后才补进去，表现为窗口改尺寸 + 新卡重放进场动画（长时间不用后尤其明显）。
@@ -226,6 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 EntityDetector().entities(in: text)
             }.value
             guard !entities.isEmpty, let self else { return }
+            if let id = item.id, id <= self.clearedThrough { return }
             self.entityHUDController?.show(item: item, entities: entities)
         }
     }
