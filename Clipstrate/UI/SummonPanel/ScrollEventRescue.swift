@@ -37,6 +37,8 @@ final class ScrollEventRescue {
         pointerOverride: NSPoint? = nil
     ) -> Bool {
         guard event.type == .scrollWheel, let window = assumeWindow ?? event.window else { return false }
+        // 直投会绕过后续 monitor，必须和正常路径遵守同一轮唤出的惯性边界。
+        if let panel = window as? SummonPanel, panel.isPreviousMomentum(event) { return true }
         // 判定「事件坐标是否还在窗口内」：留 2pt 容差，避免边缘抖动误判。
         let location = event.locationInWindow
         let windowBounds = NSRect(origin: .zero, size: window.frame.size).insetBy(dx: -2, dy: -2)

@@ -106,7 +106,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         placementAnchor = SelectionGrabber.caretRect()
             ?? CGRect(origin: NSEvent.mouseLocation, size: .zero)
         updateLayout()
-        panel.orderFrontRegardless()
+        panel.orderFrontForPresentation()
         panel.makeKey()                              // 接收键盘但不激活 App
         installMonitors()
         isVisible = true

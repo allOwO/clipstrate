@@ -5,4 +5,22 @@ import AppKit
 final class SummonPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    // 窗口复用，上一轮轻扫的惯性可能在重新唤出后才投递。等本轮有真实手势
+    // 再接收惯性，不靠固定延迟，以免吞掉用户马上开始的下一次滑动。
+    private var awaitingGesture = false
+
+    func orderFrontForPresentation() {
+        awaitingGesture = true
+        orderFrontRegardless()
+    }
+
+    func isPreviousMomentum(_ event: NSEvent) -> Bool {
+        guard awaitingGesture else { return false }
+        if !event.momentumPhase.isEmpty { return true }
+        if event.phase.contains(.began) || event.phase.contains(.changed) {
+            awaitingGesture = false
+        }
+        return false
+    }
 }

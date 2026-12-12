@@ -185,6 +185,31 @@ final class SummonPanelScrollDiagTests: XCTestCase {
 
     // MARK: - 场景
 
+    func testReopenStopsPreviousMomentumButAllowsNextGesture() throws {
+        try setUpPanel()
+        func flick() {
+            send(deltaX: -30, scrollPhase: 1, momentumPhase: 0)
+            send(deltaX: 0, scrollPhase: 4, momentumPhase: 0)
+            send(deltaX: -40, scrollPhase: 0, momentumPhase: 1)
+            for _ in 0..<8 { send(deltaX: -40, scrollPhase: 0, momentumPhase: 2) }
+        }
+        flick()
+        XCTAssertGreaterThan(offsetX, 100)
+        model.endPresentation()
+        panel.orderOut(nil)
+        model.beginPresentation()
+        panel.orderFrontForPresentation()
+        pump(0.05)
+        XCTAssertEqual(offsetX, 0, accuracy: 1)
+        for _ in 0..<12 { send(deltaX: -40, scrollPhase: 0, momentumPhase: 2) }
+        send(deltaX: 0, scrollPhase: 0, momentumPhase: 3)
+        pump(0.35)
+        XCTAssertEqual(offsetX, 0, accuracy: 1, "上次轻扫的惯性不能带走新一轮的首卡")
+        flick()
+        send(deltaX: 0, scrollPhase: 0, momentumPhase: 3)
+        XCTAssertGreaterThan(offsetX, 100, "重新唤出后的第一次滑动必须有效")
+    }
+
     /// 1. 基线：纯 changed 手势流（首轮已验证绿，保留做回归锚点）。
     func testPlainGestureScrollReachesEnd() throws {
         try setUpPanel()

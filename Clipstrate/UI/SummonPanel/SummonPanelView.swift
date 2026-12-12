@@ -6,6 +6,8 @@ import SwiftUI
 struct SummonPanelView: View {
     @ObservedObject var model: SummonPanelModel
 
+    private enum ScrollTarget { case strip }
+
     // 进场是整次唤出的状态。懒加载、搜索或异步刷新换入的卡直接采用当前状态，
     // 不再由每张卡的 onAppear 重新起一条延时动画。第 0 代预热时正常绘制。
     @State private var enteredEpoch = 0
@@ -111,6 +113,7 @@ struct SummonPanelView: View {
                         // 窗口整段丢弃（「指针放缝里就划不动」）。近乎不可见的背景把整条
                         // 滚动区变成可命中，也顺带避免缝隙点击误穿透到面板下方的 App。
                         .background(Color.black.opacity(0.001))
+                        .id(ScrollTarget.strip)
                     }
                 }
                 .scrollIndicators(.hidden)
@@ -143,9 +146,10 @@ struct SummonPanelView: View {
                 }
                 .onChange(of: model.presentationEpoch, initial: true) { _, epoch in
                     guard model.isPanelPresented else { return }
-                    // 重新唤出时恢复左侧留白。首次唤出本来就在起点。
-                    if epoch > 1, let first = model.items.first {
-                        proxy.scrollTo(first.contentHash, anchor: .center)
+                    // 直接对齐整条内容的起点，包含左侧留白。首卡可能尚未实例化，
+                    // 或在隐藏期间被刚复制的条目替换，不依赖它的身份。
+                    if epoch > 1, !model.items.isEmpty {
+                        proxy.scrollTo(ScrollTarget.strip, anchor: .leading)
                     }
                     enteredEpoch = epoch
                 }

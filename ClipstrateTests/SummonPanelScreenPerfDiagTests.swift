@@ -85,7 +85,7 @@ final class SummonPanelScreenPerfDiagTests: XCTestCase {
             height: SummonPanelLayout.normalPanelHeight
         )
         panel.setFrame(frame, display: true)
-        panel.orderFrontRegardless()
+        panel.orderFrontForPresentation()
         pump(0.8)
 
         let content = try XCTUnwrap(panel.contentView)
@@ -484,6 +484,31 @@ private final class FrameRecorder: NSObject {
 }
 
 extension SummonPanelScreenPerfDiagTests {
+    /// 只横向浏览，指针停在卡片外，选中索引始终为 0。模拟触控板惯性接管
+    /// 直接移动 NSClipView 的路径，同时覆盖正常退场和粘贴时立即隐藏。
+    func testReopenAfterScrollingWithoutSelectionChange() throws {
+        try setUpPanel(itemCount: 200, on: XCTUnwrap(NSScreen.main), panelWidth: 1000)
+        for immediate in [false, true] {
+            clip.setBoundsOrigin(CGPoint(x: 12000, y: clip.bounds.minY))
+            scrollView.reflectScrolledClipView(clip)
+            pump(0.1)
+            XCTAssertGreaterThan(clip.bounds.minX, 10000)
+            XCTAssertEqual(model.selectedIndex, 0)
+            model.endPresentation()
+            if !immediate { pump(0.2) }
+            panel.orderOut(nil)
+            model.beginPresentation()
+            panel.orderFrontForPresentation()
+            panel.contentView?.layoutSubtreeIfNeeded()
+            panel.displayIfNeeded()
+            CATransaction.flush()
+            XCTAssertEqual(clip.bounds.minX, 0, accuracy: 1, "首帧仍在旧位置，immediate=\(immediate)")
+            pump(0.45)
+            XCTAssertEqual(clip.bounds.minX, 0, accuracy: 1, "进场后回跳，immediate=\(immediate)")
+            XCTAssertEqual(model.selectedIndex, 0)
+        }
+    }
+
     /// 跨唤出复用同一批卡片，不应把上次浏览位置留给新一轮。
     func testKeyboardNavigationAndReopenRestoreViewport() throws {
         try setUpPanel(itemCount: 50, on: XCTUnwrap(NSScreen.main), panelWidth: 1000)
@@ -495,7 +520,7 @@ extension SummonPanelScreenPerfDiagTests {
         pump(0.2)
         panel.orderOut(nil)
         model.beginPresentation()
-        panel.orderFrontRegardless()
+        panel.orderFrontForPresentation()
         pump(0.5)
         XCTAssertEqual(model.selectedIndex, 0)
         XCTAssertEqual(clip.bounds.minX, 0, accuracy: 1)
@@ -520,7 +545,7 @@ extension SummonPanelScreenPerfDiagTests {
             let start = cpuSeconds()
             let clock = CACurrentMediaTime()
             model.beginPresentation()
-            panel.orderFrontRegardless()
+            panel.orderFrontForPresentation()
             panel.contentView?.layoutSubtreeIfNeeded()
             panel.displayIfNeeded()
             CATransaction.flush()

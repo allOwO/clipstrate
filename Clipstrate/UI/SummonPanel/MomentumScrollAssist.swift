@@ -44,6 +44,10 @@ final class MomentumScrollAssist {
     /// 返回 true 表示事件已被接管消费，调用方不应再转发。
     func handle(_ event: NSEvent, in window: NSWindow) -> Bool {
         guard event.type == .scrollWheel else { return false }
+        if let panel = window as? SummonPanel, panel.isPreviousMomentum(event) {
+            reset()
+            return true
+        }
         let momentum = event.momentumPhase
         if momentum.isEmpty {
             // 手势段 / 普通滚轮：一律放行；手指重新触板即复位接管状态。
@@ -59,7 +63,7 @@ final class MomentumScrollAssist {
             return false
         }
         if momentum.contains(.changed) {
-            guard let scrollView else { return false }
+            guard let scrollView, scrollView.window === window else { return false }
             accumulate(event)
             if !assisting,
                eventCount >= Self.deadEventThreshold,
