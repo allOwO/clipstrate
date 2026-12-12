@@ -14,6 +14,8 @@ enum ClipKind: String, Codable, Sendable, CaseIterable {
 /// 说明：`fileURLs` 为 `[String]?`，GRDB 会把它以 JSON 存进 `file_urls` TEXT 列；
 /// `kind` 以其 rawValue 存进 `kind` TEXT 列；`Bool` 列按 SQLite 惯例存 0/1。
 struct ClipItem: Codable, Sendable, Equatable, FetchableRecord, MutablePersistableRecord {
+    // 仅用于搜索命中的卡片，刻意不进 CodingKeys，不能覆盖粘贴/分词使用的原文前缀。
+    var searchExcerpt: String? = nil
     var id: Int64?
     var kind: ClipKind
     var isRich: Bool

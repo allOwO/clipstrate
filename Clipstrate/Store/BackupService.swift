@@ -113,15 +113,13 @@ actor BackupService {
 
         var result = BackupImportResult()
         if manifest.contents.history {
-            try mergeDirectory(
-                from: package.appendingPathComponent("blobs", isDirectory: true),
-                to: blobStore.locations.blobs
-            )
-            try mergeDirectory(
-                from: package.appendingPathComponent("thumbs", isDirectory: true),
-                to: blobStore.locations.thumbs
-            )
-            result.history = try await historyStore.mergeSnapshot(at: database)
+            let locations = blobStore.locations
+            result.history = try await historyStore.mergeSnapshot(at: database) {
+                try Self.mergeDirectory(from: package.appendingPathComponent("blobs"),
+                                        to: locations.blobs, fileManager: .default)
+                try Self.mergeDirectory(from: package.appendingPathComponent("thumbs"),
+                                        to: locations.thumbs, fileManager: .default)
+            }
         }
         if let ignoreData {
             try await ignoreListStore.replace(with: ignoreData)
@@ -189,7 +187,7 @@ actor BackupService {
         try fileManager.copyItem(at: source, to: destination)
     }
 
-    private func mergeDirectory(from source: URL, to destination: URL) throws {
+    private static func mergeDirectory(from source: URL, to destination: URL, fileManager: FileManager) throws {
         guard fileManager.fileExists(atPath: source.path) else { return }
         try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
         for entry in try fileManager.contentsOfDirectory(

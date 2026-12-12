@@ -1,6 +1,15 @@
 import Foundation
 import GRDB
 
+struct HistoryFilter: Equatable, Sendable {
+    enum Category: CaseIterable, Sendable {
+        case all, text, link, image, file
+    }
+    var category: Category = .all
+    var source: String?
+    var isActive: Bool { category != .all || source != nil }
+}
+
 struct HistoryMergeResult: Equatable, Sendable {
     let insertedCount: Int
     let duplicateCount: Int
@@ -131,8 +140,14 @@ final class HistoryStore: Sendable {
     /// 入库或去重置顶（01 §1.3）：命中已有 `content_hash` 则只更新
     /// `last_used_at` 并保留原 `pinned`，不新建行；否则插入新行。返回已存行。
     @discardableResult
-    func upsert(_ draft: ClipItem, at now: Int64 = HistoryStore.nowMillis()) async throws -> ClipItem {
+    func upsert(
+        _ draft: ClipItem, at now: Int64 = HistoryStore.nowMillis(),
+        persistAssets: @Sendable @escaping (inout ClipItem) throws -> Void = { _ in }
+    ) async throws -> ClipItem {
         try await dbPool.write { db in
+            // 与清空共用串行 writer，避免同 hash 的新文件写好后、入库前被清掉。
+            var draft = draft
+            try persistAssets(&draft)
             if var existing = try ClipItem
                 .filter(Column("content_hash") == draft.contentHash)
                 .fetchOne(db) {
@@ -194,40 +209,87 @@ final class HistoryStore: Sendable {
         }
     }
 
-    /// 搜索（01 §3.6 范围：正文 / label / 来源 App，同权）。≥3 字符走 FTS5 trigram，
-    /// 更短走 `LIKE` 回退；空查询回退为最近一页。
-    func search(_ query: String, limit: Int = 50) async throws -> [ClipItem] {
+    func sources() async throws -> [String] {
+        try await dbPool.read { db in
+            try String.fetchAll(db, sql: """
+                SELECT DISTINCT app_name FROM item WHERE trim(app_name) <> ''
+                ORDER BY app_name COLLATE NOCASE
+                """)
+        }
+    }
+
+    /// 搜索与筛选共用游标；先在全库应用条件，再分页。命中片段和原始前缀分开返回。
+    func search(
+        _ query: String, filter: HistoryFilter = HistoryFilter(),
+        after cursor: ClipItem? = nil, limit: Int = 50
+    ) async throws -> [ClipItem] {
         let interval = Log.signposter.beginInterval("search.keystroke")
         defer { Log.signposter.endInterval("search.keystroke", interval) }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if q.isEmpty { return try await page(limit: limit) }
+        if q.isEmpty && !filter.isActive { return try await page(after: cursor, limit: limit) }
 
         return try await dbPool.read { db in
-            if q.count >= 3 {
-                // 作为字面字符串匹配（trigram 子串），双引号转义避免 MATCH 语法歧义。
-                let match = "\"" + q.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-                return try ClipItem.fetchAll(db, sql: """
-                    SELECT \(Self.listColumns(prefix: "item")) FROM item
-                    JOIN item_fts ON item_fts.rowid = item.id
-                    WHERE item_fts MATCH ?
-                    ORDER BY item.pinned DESC, item.last_used_at DESC, item.id DESC
-                    LIMIT ?
-                    """, arguments: [match, limit])
-            } else {
-                let esc = q
-                    .replacingOccurrences(of: "\\", with: "\\\\")
-                    .replacingOccurrences(of: "%", with: "\\%")
-                    .replacingOccurrences(of: "_", with: "\\_")
-                let pattern = "%\(esc)%"
-                return try ClipItem.fetchAll(db, sql: """
-                    SELECT \(Self.listColumns()) FROM item
-                    WHERE plain_text LIKE ? ESCAPE '\\'
-                       OR label      LIKE ? ESCAPE '\\'
-                       OR app_name   LIKE ? ESCAPE '\\'
-                    ORDER BY pinned DESC, last_used_at DESC, id DESC
-                    LIMIT ?
-                    """, arguments: [pattern, pattern, pattern, limit])
+            var args = StatementArguments()
+            var conditions: [String] = []
+            var join = ""
+            var excerpt = ""
+            if filter.category == .link && q.count < 3 {
+                // 借用已有的 trigram 索引筛出链接候选，避免类型切换时扫描全库长文本。
+                join = "JOIN item_fts ON item_fts.rowid = item.id"
+                conditions.append("item_fts MATCH 'plain_text : (http OR www)'")
             }
+            if !q.isEmpty {
+                // 在 SQLite 内截取命中前后文，长正文不随整页返回。只在正文命中时展示。
+                excerpt = ", substr(item.plain_text, max(1, instr(lower(item.plain_text), lower(?)) - 12), 180) AS excerpt"
+                args += [q]
+                if q.count >= 3 {
+                    join = "JOIN item_fts ON item_fts.rowid = item.id"
+                    conditions.append("item_fts MATCH ?")
+                    args += ["\"" + q.replacingOccurrences(of: "\"", with: "\"\"") + "\""]
+                } else {
+                    let esc = q.replacingOccurrences(of: "\\", with: "\\\\")
+                        .replacingOccurrences(of: "%", with: "\\%")
+                        .replacingOccurrences(of: "_", with: "\\_")
+                    let pattern = "%\(esc)%"
+                    conditions.append("(item.plain_text LIKE ? ESCAPE '\\' OR item.label LIKE ? ESCAPE '\\' OR item.app_name LIKE ? ESCAPE '\\')")
+                    args += [pattern, pattern, pattern]
+                }
+            }
+            switch filter.category {
+            case .all: break
+            case .text: conditions.append("item.kind = 'text'")
+            case .image: conditions.append("item.kind = 'image'")
+            case .file: conditions.append("item.kind = 'file'")
+            case .link:
+                conditions.append("item.kind = 'text' AND (item.plain_text LIKE '%https://%' OR item.plain_text LIKE '%http://%' OR item.plain_text LIKE '%www.%')")
+            }
+            if let source = filter.source {
+                conditions.append("item.app_name = ?")
+                args += [source]
+            }
+            if let cursor, let id = cursor.id {
+                conditions.append("(item.pinned, item.last_used_at, item.id) < (?, ?, ?)")
+                args += [cursor.pinned, cursor.lastUsedAt, id]
+            }
+            args += [limit]
+            let rows = try Row.fetchCursor(db, sql: """
+                SELECT \(Self.listColumns(prefix: "item"))\(excerpt) FROM item \(join)
+                WHERE \(conditions.joined(separator: " AND "))
+                ORDER BY item.pinned DESC, item.last_used_at DESC, item.id DESC LIMIT ?
+                """, arguments: args)
+            var items: [ClipItem] = []
+            while let row = try rows.next() {
+                var item = try ClipItem(row: row)
+                if !q.isEmpty, let fragment: String = row["excerpt"],
+                   let hit = fragment.range(of: q, options: .caseInsensitive) {
+                    let before = fragment[..<hit.lowerBound]
+                    let start = before.lastIndex(where: { $0.isNewline }).map { fragment.index(after: $0) }
+                        ?? fragment.startIndex
+                    item.searchExcerpt = String(fragment[start...])
+                }
+                items.append(item)
+            }
+            return items
         }
     }
 
@@ -298,6 +360,29 @@ final class HistoryStore: Sendable {
         _ = try await dbPool.write { db in try ClipItem.deleteAll(db) }
     }
 
+    /// 用户确认清理后才调用。删除提交后再清文件，且在归还 writer 之前完成，
+    /// 保证失败回滚不会丢文件，也不误删清理后新捕获的同名资源。
+    func clearHistory(blobs: BlobStore) async throws -> Int64 {
+        try await dbPool.writeWithoutTransaction { db in
+            var paths: [RetentionCandidate] = []
+            var lastID: Int64 = 0
+            try db.inTransaction {
+                lastID = try Int64.fetchOne(db, sql: "SELECT MAX(id) FROM item") ?? 0
+                paths = try RetentionCandidate.fetchAll(db, sql: """
+                    SELECT id, byte_size AS byteSize, blob_path AS blobPath, thumb_path AS thumbPath
+                    FROM item WHERE blob_path IS NOT NULL OR thumb_path IS NOT NULL
+                    """)
+                try db.execute(sql: "DELETE FROM item")
+                return .commit
+            }
+            for asset in paths {
+                if let path = asset.blobPath, Self.isSafeAssetName(path) { blobs.deleteBlob(path) }
+                if let path = asset.thumbPath, Self.isSafeAssetName(path) { blobs.deleteThumb(path) }
+            }
+            return lastID
+        }
+    }
+
     // MARK: - 备份
 
     /// 生成 WAL 安全、紧凑的 SQLite 快照。`VACUUM INTO` 不在事务内执行，
@@ -319,7 +404,9 @@ final class HistoryStore: Sendable {
 
     /// 合并另一份 Clipstrate 快照。按 `content_hash` 去重，保留本地已有记录，
     /// 新记录沿用原时间戳与置顶状态，并由现有触发器同步 FTS。
-    func mergeSnapshot(at source: URL) async throws -> HistoryMergeResult {
+    func mergeSnapshot(
+        at source: URL, persistAssets: @escaping @Sendable () throws -> Void = {}
+    ) async throws -> HistoryMergeResult {
         let importedItems = try await Task.detached(priority: .utility) {
             let sourceQueue = try DatabaseQueue(path: source.path)
             return try sourceQueue.read { db in
@@ -332,6 +419,7 @@ final class HistoryStore: Sendable {
         }
 
         return try await dbPool.write { db in
+            try persistAssets()
             var insertedCount = 0
             var duplicateCount = 0
             for var item in importedItems {
@@ -356,14 +444,12 @@ final class HistoryStore: Sendable {
     private static func hasSafeAssetPaths(_ item: ClipItem) -> Bool {
         [item.blobPath, item.thumbPath]
             .compactMap { $0 }
-            .allSatisfy { path in
-                !path.isEmpty
-                    && path != "."
-                    && path != ".."
-                    && URL(fileURLWithPath: path).lastPathComponent == path
-                    && !path.contains("/")
-                    && !path.contains("\\")
-            }
+            .allSatisfy(isSafeAssetName)
+    }
+
+    private static func isSafeAssetName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/")
+            && !name.contains("\\") && !name.contains("\0")
     }
 
     // MARK: - 工具

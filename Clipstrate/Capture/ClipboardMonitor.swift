@@ -91,27 +91,28 @@ actor ClipboardMonitor {
             return
         }
         do {
-            var item = clip.item
-            if let data = clip.blobData, let name = clip.item.blobPath {
-                try blobs.writeBlob(data, name: name)
-            }
-            if item.kind == .image, let data = clip.blobData {
-                let artifact = await Task.detached(priority: .utility) {
+            let data = clip.blobData
+            let thumbnail: ImageThumbnailArtifact?
+            if clip.item.kind == .image, let data {
+                thumbnail = await Task.detached(priority: .utility) {
                     ImageThumbnailer.makeJPEG(from: data)
                 }.value
-                if let artifact {
-                    let name = artifact.fileName(
-                        contentHash: item.contentHash,
-                        originalByteSize: item.byteSize
-                    )
+            } else {
+                thumbnail = nil
+            }
+            let saved = try await store.upsert(clip.item) { [blobs] item in
+                if let data, let name = item.blobPath {
+                    try blobs.writeBlob(data, name: name)
+                }
+                if let thumbnail {
+                    let name = thumbnail.fileName(contentHash: item.contentHash, originalByteSize: item.byteSize)
                     do {
-                        item.thumbPath = try blobs.writeThumb(artifact.jpegData, name: name)
+                        item.thumbPath = try blobs.writeThumb(thumbnail.jpegData, name: name)
                     } catch {
                         Log.capture.error("thumbnail persist failed: \(String(describing: error), privacy: .public)")
                     }
                 }
             }
-            let saved = try await store.upsert(item)
             Log.capture.debug("captured id=\(saved.id ?? -1, privacy: .public) kind=\(saved.kind.rawValue, privacy: .public)")
             onCapture?(saved)
         } catch {

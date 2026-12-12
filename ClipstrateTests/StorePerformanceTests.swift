@@ -52,6 +52,7 @@ final class StorePerformanceTests: XCTestCase {
         // FTS trigram 子串搜索命中唯一目标。
         let (hits, searchTime) = try await measureAsync { try await store.search("tag9999", limit: 50) }
         XCTAssertTrue(hits.contains { $0.contentHash == "h9999" })
+        print("[history] 10000 rows: page=\(pageTime) next=\(page2Time) search=\(searchTime)")
         XCTAssertLessThan(searchTime, .milliseconds(250), "1 万条 FTS 搜索不应退化")
     }
 }

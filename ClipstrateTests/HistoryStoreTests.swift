@@ -192,3 +192,53 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertNil(missing, "行不存在返回 nil，调用方回退预览")
     }
 }
+
+extension HistoryStoreTests {
+    func testCombinedFilterAndLongHitPreservePastePrefix() async throws {
+        let prefix = String(repeating: "a", count: 800)
+        for i in 1...3 {
+            try await store.upsert(text(prefix + "https://demo.test/中文命中", hash: "s\(i)", appName: "Safari"), at: Int64(i))
+        }
+        try await store.upsert(text("中文命中", hash: "other", appName: "Safari"))
+        try await store.upsert(text("https://demo.test/中文命中", hash: "x", appName: "Notes"))
+        let filter = HistoryFilter(category: .link, source: "Safari")
+        let links = try await store.search("", filter: filter)
+        XCTAssertEqual(links.count, 3)
+        let page = try await store.search("中文命中", filter: filter, limit: 2)
+        XCTAssertEqual(page.map(\.contentHash), ["s3", "s2"])
+        XCTAssertTrue(page.first?.searchExcerpt?.contains("中文命中") == true)
+        XCTAssertEqual(page.first?.plainText, String(prefix.prefix(HistoryStore.previewTextLength)))
+        let next = try await store.search("中文命中", filter: filter, after: page.last, limit: 2)
+        XCTAssertEqual(next.map(\.contentHash), ["s1"])
+        let short = try await store.search("命中", filter: filter)
+        XCTAssertEqual(short.count, 3)
+        let sources = try await store.sources()
+        XCTAssertEqual(sources, ["Notes", "Safari"])
+    }
+
+    func testClearHistoryRemovesLocalAssetsAndIndexOnly() async throws {
+        let blobs = try BlobStore(blobsDir: tempDir.appendingPathComponent("blobs"),
+                                  thumbsDir: tempDir.appendingPathComponent("thumbs"))
+        let file = tempDir.appendingPathComponent("keep")
+        try Data([1]).write(to: file)
+        let draft = ClipItem(kind: .image, label: "screen shot", blobPath: "a.png",
+                             thumbPath: "a.jpg", contentHash: "img", pinned: true)
+        let saved = try await store.upsert(draft) { item in
+            try blobs.writeBlob(Data([1]), name: "a.png")
+            try blobs.writeThumb(Data([2]), name: "a.jpg")
+        }
+        try await store.upsert(ClipItem(kind: .file, blobPath: "../keep", fileURLs: [file.path], contentHash: "f"))
+        let cleared = try await store.clearHistory(blobs: blobs)
+        XCTAssertGreaterThanOrEqual(cleared, saved.id!)
+        let count = try await store.count()
+        let hits = try await store.search("screen")
+        XCTAssertEqual(count, 0)
+        XCTAssertTrue(hits.isEmpty)
+        XCTAssertFalse(blobs.blobExists("a.png"))
+        XCTAssertFalse(blobs.thumbExists("a.jpg"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        let new = try await store.upsert(draft) { _ in try blobs.writeBlob(Data([3]), name: "a.png") }
+        XCTAssertGreaterThan(new.id!, cleared)
+        XCTAssertEqual(try blobs.readBlob("a.png"), Data([3]))
+    }
+}
