@@ -54,8 +54,8 @@ final class PopoverModelTests: XCTestCase {
         _ = try await store.upsert(
             ClipItem(kind: .text, plainText: "无关内容", contentHash: "hy", byteSize: 10), at: 200)
 
-        model.query = "验证码"
-        await model.performSearch()
+        model.setQuery("验证码")
+        await model.loadFirstPage()
         XCTAssertEqual(model.items.map(\.contentHash), ["hx"])
     }
 
@@ -68,8 +68,8 @@ final class PopoverModelTests: XCTestCase {
 
     func testReloadResetsQueryAndLoadsRecent() async throws {
         try await seed(5)
-        model.query = "item-2"
-        await model.performSearch()
+        model.setQuery("item-2")
+        await model.loadFirstPage()
         XCTAssertEqual(model.items.count, 1)
 
         await model.reload()
@@ -98,8 +98,8 @@ extension PopoverModelTests {
         await model.confirmClear()
         let count = try await store.count()
         XCTAssertEqual(count, 5)
-        model.query = "item-4"
-        await model.performSearch()
+        model.setQuery("item-4")
+        await model.loadFirstPage()
         XCTAssertEqual(model.items.count, 1)
         model.requestClear()
         await model.confirmClear()
@@ -116,8 +116,7 @@ extension PopoverModelTests {
         try await seed(65)
         model.toggleFilters()
         model.setFilter(HistoryFilter(category: .text))
-        model.query = "item-"
-        model.queryDidChange()
+        model.setQuery("item-")
         try await Task.sleep(for: .milliseconds(260))
         XCTAssertEqual(model.items.count, 50)
         await model.loadNextPage()
@@ -127,5 +126,21 @@ extension PopoverModelTests {
         XCTAssertEqual(model.previewItem?.contentHash, "h1")
         model.trimToFirstPage()
         XCTAssertNil(model.previewItem)
+    }
+
+    func testSearchFocusWritebackKeepsPaginationAndPreviewPosition() async throws {
+        try await seed(105)
+        await model.reload()
+        let firstPageID = model.resultsID
+        model.setQuery("")
+        await model.loadNextPage()
+        XCTAssertEqual(model.items.count, 100)
+        model.togglePreview(model.items.last)
+        model.togglePreview()
+        model.setQuery("")
+        try await Task.sleep(for: .milliseconds(240))
+        XCTAssertEqual(model.resultsID, firstPageID)
+        await model.loadNextPage()
+        XCTAssertEqual(model.items.count, 105)
     }
 }

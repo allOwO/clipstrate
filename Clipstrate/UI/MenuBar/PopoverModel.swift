@@ -6,7 +6,7 @@ final class PopoverModel: ObservableObject {
     enum ClearState { case idle, confirming, clearing, failed }
 
     @Published private(set) var items: [ClipItem] = []
-    @Published var query = ""
+    @Published private(set) var query = ""
     @Published private(set) var resultQuery = ""
     @Published private(set) var filter = HistoryFilter()
     @Published private(set) var showsFilters = false
@@ -81,7 +81,14 @@ final class PopoverModel: ObservableObject {
         queryDidChange()
     }
 
-    func queryDidChange() {
+    func setQuery(_ value: String) {
+        // 搜索框获得或恢复焦点时可能原样写回。此时保留分页游标和在途请求。
+        guard value != query else { return }
+        query = value
+        queryDidChange()
+    }
+
+    private func queryDidChange() {
         invalidateRequests()
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(150))

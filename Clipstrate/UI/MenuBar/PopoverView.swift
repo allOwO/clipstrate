@@ -93,10 +93,7 @@ struct PopoverView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                TextField("搜索", text: Binding(get: { model.query }, set: {
-                    model.query = $0
-                    model.queryDidChange()
-                }))
+                TextField("搜索", text: Binding(get: { model.query }, set: { model.setQuery($0) }))
                     .textFieldStyle(.plain)
                     .frame(width: 220)
                     .focused($searchFocused)
