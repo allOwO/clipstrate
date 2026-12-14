@@ -203,23 +203,23 @@ private struct PopoverCard: View {
     var body: some View {
         let presentation = ClipCardPresentation(item: item)
         return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 4) {
-                Text(presentation.typeLabel)
-                    .font(DS.Typography.cardTypeLabel)
-                Text(ClipTime.relative(item.lastUsedAt))
-                    .font(.system(size: 10))
-                    .lineLimit(1)
-            }
-            .padding(.trailing, 22)
-            .foregroundStyle(.secondary)
+            Text(presentation.typeLabel)
+                .font(DS.Typography.cardTypeLabel)
+                .foregroundStyle(.secondary)
+                .frame(height: 16)
+                .padding(.trailing, PreviewButton.width + 2)
             content(presentation)
             Spacer(minLength: 0)
-            if let source = presentation.sourceName {
-                SearchHighlight.text(source, query: query)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+            HStack(spacing: 4) {
+                if let source = presentation.sourceName {
+                    SearchHighlight.text(source, query: query)
+                }
+                Spacer(minLength: 0)
+                Text(ClipTime.relative(item.lastUsedAt)).fixedSize()
             }
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
         }
         .padding(10)
         .frame(width: 150, height: 150, alignment: .topLeading)

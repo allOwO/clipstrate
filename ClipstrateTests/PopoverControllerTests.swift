@@ -127,7 +127,7 @@ extension PopoverControllerTests {
         try await click(80, 150)
         XCTAssertEqual(copied, 1)
         copied = 0
-        try await click(147, 201)
+        try await click(119, 201)
         XCTAssertNotNil(model.previewItem)
         XCTAssertEqual(copied, 0)
         model.cancelTransientUI()

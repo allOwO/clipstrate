@@ -601,12 +601,18 @@ extension SummonPanelScreenPerfDiagTests {
             NSApp.sendEvent(up)
             pump(0.4)
         }
-        try click(NSPoint(x: left + DS.Metrics.cardSelected.width - 19, y: top - 18))
+        try click(NSPoint(x: left + DS.Metrics.cardSelected.width - 46, y: top - 17))
         XCTAssertNotNil(model.previewItem)
         XCTAssertEqual(activated, 0)
         model.closePreview()
         pump(0.25)
         XCTAssertNil(model.previewItem)
+        // 底部“筛选”旁的预览在卡片右侧滚出视口时仍可点击。
+        try click(NSPoint(x: viewport.midX - 256, y: viewport.minY - 33))
+        XCTAssertEqual(model.previewItem?.contentHash, model.items[0].contentHash)
+        XCTAssertEqual(activated, 0)
+        model.closePreview()
+        pump(0.25)
         try click(NSPoint(x: left + 70, y: top - 50))
         XCTAssertEqual(activated, 1)
     }

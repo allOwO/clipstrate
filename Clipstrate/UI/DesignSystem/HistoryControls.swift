@@ -95,21 +95,26 @@ enum SearchHighlight {
     }
 }
 
-/// 独立命中区域放在卡片的点击手势外，点击眼睛不触发复制或粘贴。
+/// 文字和图标共用一个命中区。实色衬底在明暗壁纸上都可读，不再叠玻璃采样。
 struct PreviewButton: View {
+    static let width: CGFloat = 58
     let open: () -> Void
 
     var body: some View {
         Button(action: open) {
-            Image(systemName: "eye")
-                .font(.system(size: 12, weight: .medium))
-                .frame(width: 28, height: 26)
-                .contentShape(Rectangle())
+            HStack(spacing: 4) {
+                Image(systemName: "eye")
+                Text("预览")
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: Self.width, height: 22)
+            .background(.black.opacity(0.68), in: Capsule())
+            .padding(6)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
         .accessibilityLabel("快速预览")
         .help("快速预览 (⌘Y)")
-        .padding(5)
     }
 }

@@ -183,7 +183,7 @@ struct SummonPanelView: View {
             }
             .frame(height: DS.Metrics.cardSelected.height + SummonPanelLayout.shadowPadding * 2)
 
-            SummonHintPill(model: model)
+            SummonHintPill(model: model, canPreview: !model.items.isEmpty)
         }
         .padding(.vertical, SummonPanelLayout.verticalPadding)
     }
@@ -442,6 +442,7 @@ private struct SummonCardView: View, Equatable {
                 .font(DS.Typography.cardTypeLabel)
                 .tracking(0.4)
                 .foregroundStyle(.tertiary)
+                .fixedSize()
 
             Spacer(minLength: 2)
 
@@ -456,7 +457,7 @@ private struct SummonCardView: View, Equatable {
             }
         }
         .frame(height: 16)
-        .padding(.trailing, isSelected ? 26 : 0)
+        .padding(.trailing, isSelected ? PreviewButton.width + 2 : 0)
         .padding(.bottom, 6)
     }
 
@@ -728,6 +729,7 @@ private extension SummonPanelFocus {
 
 private struct SummonHintPill: View {
     let model: SummonPanelModel
+    let canPreview: Bool
 
     var body: some View {
         HStack(spacing: 11) {
@@ -736,6 +738,13 @@ private struct SummonHintPill: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+            Button(action: { model.handle(.togglePreview) }) {
+                Label("预览", systemImage: "eye").contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.primary)
+            .help("快速预览选中卡片 (⌘Y)")
+            .disabled(!canPreview)
             hint("←→", "选择")
             if let digitKey = Self.digitHintKey { hint(digitKey, "快速粘贴") }
             hint("⏎", Settings.returnAction == .paste ? "/ 单击粘贴" : "/ 单击复制")
