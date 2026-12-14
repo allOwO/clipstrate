@@ -58,8 +58,10 @@ final class SummonPanelScreenPerfDiagTests: XCTestCase {
 
     // MARK: - 夹具（与 SummonPanelScrollDiagTests 同款，追加 targetScreen / 宽度可控）
 
-    private func setUpPanel(itemCount: Int, on screen: NSScreen, panelWidth: CGFloat) throws {
-        model = SummonPanelModel(historyStore: nil, initialItems: makeItems(itemCount))
+    private func setUpPanel(
+        itemCount: Int, on screen: NSScreen, panelWidth: CGFloat, fixture: SummonPanelModel? = nil
+    ) throws {
+        model = fixture ?? SummonPanelModel(historyStore: nil, initialItems: makeItems(itemCount))
         panel = SummonPanel(
             contentRect: NSRect(x: 0, y: 0, width: panelWidth,
                                height: SummonPanelLayout.normalPanelHeight),
@@ -607,5 +609,63 @@ extension SummonPanelScreenPerfDiagTests {
         XCTAssertNil(model.previewItem)
         try click(NSPoint(x: left + 70, y: top - 50))
         XCTAssertEqual(activated, 1)
+    }
+}
+
+extension SummonPanelScreenPerfDiagTests {
+    /// 在第一张图片卡上量动画中间帧，避免前一张卡收缩时整条横移影响测量。
+    func testThumbnailGrowthKeepsBottomLeftFixed() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let blobs = try BlobStore(blobsDir: root.appendingPathComponent("blobs"),
+                                  thumbsDir: root.appendingPathComponent("thumbs"))
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(
+            ImageRenderer(content: Color(red: 1, green: 0, blue: 0).frame(width: 120, height: 80)).cgImage
+        ))
+        let name = try blobs.writeThumb(try XCTUnwrap(bitmap.representation(using: .png, properties: [:])),
+                                        name: UUID().uuidString + ".png")
+        let item = ClipItem(kind: .image, label: "图片 2026-12-14", thumbPath: name, contentHash: name,
+                            appName: "Example App", byteSize: 5432, lastUsedAt: HistoryStore.nowMillis())
+        let fixture = SummonPanelModel(historyStore: nil, blobStore: blobs, initialItems: [item] + makeItems(8))
+        let thumbnail = await CardAssetLoader.shared.thumbnail(named: name, store: blobs)
+        XCTAssertNotNil(thumbnail)
+        try setUpPanel(itemCount: 9, on: XCTUnwrap(NSScreen.main), panelWidth: 1000, fixture: fixture)
+        let host = try XCTUnwrap(panel.contentView)
+        try await Task.sleep(for: .milliseconds(150))
+        // 排除邻卡额外的纵向波浪，单独量选中生长，不改变用户设置。
+        model.wave.preparePresentation(enabled: false)
+        model.handle(.moveRight)
+        pump(0.3)
+        // 只扫描穿过红色缩略图的两条线。cacheDisplay 不含玻璃合成层，但包含缩略图。
+        func thumbnailRect() throws -> CGRect {
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let scale = CGFloat(rep.pixelsWide) / host.bounds.width
+            func red(_ x: Int, _ y: Int) -> Bool {
+                guard let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                return color.redComponent > 0.8 && color.greenComponent < 0.3 && color.blueComponent < 0.3
+            }
+            let xs = (Int(21 * scale)..<Int(263 * scale)).filter { red($0, Int(150 * scale)) }
+            let ys = (Int(50 * scale)..<Int(201 * scale)).filter { red(Int(65 * scale), $0) }
+            return CGRect(x: CGFloat(try XCTUnwrap(xs.first)) / scale,
+                          y: CGFloat(try XCTUnwrap(ys.first)) / scale,
+                          width: CGFloat(xs.count) / scale, height: CGFloat(ys.count) / scale)
+        }
+        let initial = try thumbnailRect()
+        model.handle(.moveLeft)
+        var last = initial
+        for step in 0..<7 {
+            pump(step == 6 ? 0.2 : 0.015)
+            let rect = try thumbnailRect()
+            XCTAssertEqual(rect.minX, initial.minX, accuracy: 1)
+            XCTAssertEqual(rect.maxY, initial.maxY, accuracy: 1)
+            XCTAssertLessThanOrEqual(rect.minY, last.minY + 1)
+            XCTAssertGreaterThanOrEqual(rect.maxX, last.maxX - 1)
+            last = rect
+        }
+        let small = DS.Metrics.cardUnselected
+        let large = DS.Metrics.cardSelected
+        XCTAssertEqual(last.width - initial.width, large.width - small.width, accuracy: 1)
+        XCTAssertEqual(last.height - initial.height, large.height - small.height, accuracy: 1)
     }
 }

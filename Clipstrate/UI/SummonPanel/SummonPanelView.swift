@@ -67,7 +67,9 @@ struct SummonPanelView: View {
     }
 
     private var cardLayer: some View {
-        VStack(spacing: DS.Metrics.hintPillGap) {
+        let growth: Animation? = MotionPolicy.prefersReducedMotion ? nil :
+            (model.isScrolling ? DS.Anim.cardGrowScrolling : DS.Anim.cardGrow)
+        return VStack(spacing: DS.Metrics.hintPillGap) {
             if model.isSearching || model.showsFilters { searchCapsule }
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
@@ -79,6 +81,7 @@ struct SummonPanelView: View {
                         GlassEffectContainer(spacing: 0) {
                             LazyHStack(alignment: .bottom, spacing: DS.Metrics.cardSpacing) {
                                 ForEach(model.items.enumerated(), id: \.element.contentHash) { index, item in
+                                    let distance = abs(index - model.selectedIndex)
                                     SummonCardView(
                                         item: item,
                                         index: index,
@@ -86,8 +89,7 @@ struct SummonPanelView: View {
                                         focusedActionIndex: index == model.selectedIndex ? model.focus.actionIndex : nil,
                                         model: model,
                                         query: model.resultQuery,
-                                        timeEpoch: index == model.selectedIndex ? model.presentationEpoch : 0,
-                                        isScrolling: model.isScrolling
+                                        timeEpoch: index == model.selectedIndex ? model.presentationEpoch : 0
                                     )
                                     .equatable()
                                     // 波浪放大（「完整特效」）：纯 visualEffect 变换，不参与
@@ -96,8 +98,7 @@ struct SummonPanelView: View {
                                     // 不在时凸形按与选中卡的档位距离跟着键盘走。
                                     .waveMagnify(
                                         model.wave,
-                                        distanceFromSelection: abs(index - model.selectedIndex),
-                                        isScrolling: model.isScrolling
+                                        distanceFromSelection: distance
                                     )
                                     .modifier(CardEntrance(
                                         index: index, visible: cardsVisible, closing: !model.isPanelPresented
@@ -105,6 +106,10 @@ struct SummonPanelView: View {
                                     // 固定高度底对齐槽位：卡片长大只在槽内向上发生，
                                     // 不改变行高、不引起纵向重排或向下过冲。
                                     .frame(height: DS.Metrics.cardSelected.height, alignment: .bottom)
+                                    // 动画必须包住槽位，否则 SwiftUI 先把顶边跳到终点，
+                                    // 再从上向下长高，造成整张卡的底边跳动。
+                                    // 邻卡波浪与选中卡共用同一曲线，影响半径外不启动事务。
+                                    .animation(growth, value: min(distance, WaveMagnify.settledSteps))
                                 }
                             }
                         }
@@ -345,13 +350,12 @@ private struct SummonCardView: View, Equatable {
     let model: SummonPanelModel
     let query: String
     let timeEpoch: Int
-    let isScrolling: Bool
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.model === rhs.model && lhs.index == rhs.index && lhs.isSelected == rhs.isSelected
             && lhs.focusedActionIndex == rhs.focusedActionIndex
             && lhs.query == rhs.query && lhs.timeEpoch == rhs.timeEpoch
-            && lhs.isScrolling == rhs.isScrolling && lhs.item == rhs.item
+            && lhs.item == rhs.item
     }
 
     private var size: CGSize {
@@ -384,11 +388,21 @@ private struct SummonCardView: View, Equatable {
                 actions.padding([.horizontal, .bottom], 10)
             }
         }
-        // 内层只按目标尺寸排版一次，避免正文、按钮和来源角标在每一帧重新换行。
-        // 外框与描边继续平滑生长，超出动画中间尺寸的内容由下面的圆角轮廓裁掉。
+        // 文本只按目标尺寸排版一次。图片跟随外框的实际尺寸向右上长大。
         .frame(width: size.width, height: size.height, alignment: .topLeading)
-        .animation(nil, value: isSelected)
-        .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .transaction(value: isSelected) { transaction in
+            if item.kind != .image { transaction.animation = nil }
+        }
+        .frame(width: size.width, height: size.height, alignment: .bottomLeading)
+        .contentShape(RoundedRectangle(cornerRadius: DS.Metrics.cardCornerRadius, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("第 \(index + 1) 条，\(presentation.typeLabel)，\(presentation.body)")
+        .overlay(alignment: .topTrailing) {
+            if isSelected {
+                PreviewButton { model.handle(.togglePreview) }
+                    .transition(.identity)
+            }
+        }
         // 内容一律裁到卡片轮廓内（在 glass/描边/阴影之前），任何内容都不外溢。
         .clipShape(RoundedRectangle(cornerRadius: DS.Metrics.cardCornerRadius, style: .continuous))
         // 不给选中卡加灰 tint：选中已由「放大 + 强调色描边」表达；
@@ -408,23 +422,6 @@ private struct SummonCardView: View, Equatable {
                 .opacity(ringOpacity)
         }
         // 不再叠显式 shadow：glassEffect 自带四周均匀的 Liquid Glass 投影。
-        // 选中生长走缓出（零过冲，不会下探；固定槽位底对齐再加一道保险）：
-        // 滚动中实时选中每掠过一张卡切换一次，瞬时切换会让两卡之间整段 124pt 瞬移,
-        // 表现为顿挫;缓动让相邻卡平滑滑移。减弱动态下回到瞬时切换。
-        // 滚动中换短曲线：换卡约 29ms 一次，0.12s 的生长在 60Hz 下每 1.9 帧就被重定向、
-        // 全程走不完（实测见 DS.Anim.cardGrowScrolling 注释）。
-        .animation(
-            MotionPolicy.prefersReducedMotion
-                ? nil
-                : (isScrolling ? DS.Anim.cardGrowScrolling : DS.Anim.cardGrow),
-            value: isSelected
-        )
-        .contentShape(RoundedRectangle(cornerRadius: DS.Metrics.cardCornerRadius, style: .continuous))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("第 \(index + 1) 条，\(presentation.typeLabel)，\(presentation.body)")
-        .overlay(alignment: .topTrailing) {
-            if isSelected { PreviewButton { model.handle(.togglePreview) } }
-        }
         .onHover { hovering in if hovering { model.hoverSelect(at: index) } }
     }
 
@@ -580,19 +577,20 @@ private struct ImageCardContent: View {
                 }
                 .background(DS.Colors.placeholderFill)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            if isSelected || !query.isEmpty {
-                SearchHighlight.text(presentation.body, query: query)
-                    .font(DS.Typography.cardMeta)
-                    .lineLimit(1)
+            // 固定为一行，选中时新增的日期不能把缩略图底边往上顶。
+            HStack(spacing: 4) {
+                if isSelected || !query.isEmpty {
+                    SearchHighlight.text(presentation.body, query: query)
+                }
+                if let meta = presentation.meta {
+                    Text(meta).foregroundStyle(.secondary)
+                }
             }
-            if let meta = presentation.meta {
-                Text(meta)
-                    .font(DS.Typography.cardMeta)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+            .font(DS.Typography.cardMeta)
+            .lineLimit(1)
+            .frame(height: 14)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
         .task(id: item.thumbPath) {
             guard let name = item.thumbPath, let blobStore else { return }
             thumbnail = await CardAssetLoader.shared.thumbnail(named: name, store: blobStore)
